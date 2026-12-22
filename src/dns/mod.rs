@@ -18,6 +18,9 @@ pub struct DnsConfig {
     pub listen: String,
     #[serde(alias = "fake-ip")]
     pub fake_ip: bool,
+    /// 兼容 Clash/Mihomo 常用的 `enhanced-mode: fake-ip` 写法。
+    #[serde(alias = "enhanced-mode")]
+    pub enhanced_mode: Option<String>,
     /// 上游 DNS 服务器（IP 或 IP:port）。
     pub nameserver: Vec<String>,
     /// 备用上游（nameserver 失败时使用）。
@@ -36,6 +39,7 @@ impl Default for DnsConfig {
             enable: false,
             listen: "127.0.0.1:1053".to_string(),
             fake_ip: false,
+            enhanced_mode: None,
             nameserver: vec!["223.5.5.5:53".to_string(), "119.29.29.29:53".to_string()],
             fallback: vec!["8.8.8.8:53".to_string(), "1.1.1.1:53".to_string()],
             fake_ip_range: "198.18.0.1/16".to_string(),
@@ -111,10 +115,24 @@ fn parse_range(s: &str) -> Option<(u32, u32)> {
     Some((u32::from(ip), mask))
 }
 
+impl DnsConfig {
+    /// 兼容 Mihomo/Clash 常用的 `enhanced-mode: fake-ip` 写法。
+    pub fn normalize(&mut self) {
+        if self
+            .enhanced_mode
+            .as_deref()
+            .is_some_and(|m| m.eq_ignore_ascii_case("fake-ip"))
+        {
+            self.fake_ip = true;
+        }
+    }
+}
+
 /// 启动内置 DNS 服务，返回共享状态与后台任务句柄。
 pub async fn start(
-    cfg: DnsConfig,
+    mut cfg: DnsConfig,
 ) -> anyhow::Result<(Arc<DnsState>, tokio::task::JoinHandle<()>)> {
+    cfg.normalize();
     let state = Arc::new(DnsState::new(&cfg.fake_ip_range));
     let sock = Arc::new(UdpSocket::bind(&cfg.listen).await?);
     tracing::info!("DNS server listening on {} (fake_ip={})", cfg.listen, cfg.fake_ip);
@@ -355,6 +373,21 @@ mod tests {
         assert_eq!(state.resolve_fake(IpAddr::V4(ip1)).as_deref(), Some("example.com"));
         assert!(state.is_fake(IpAddr::V4(ip3)));
         assert!(!state.is_fake(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))));
+    }
+
+    #[test]
+    fn enhanced_mode_fake_ip_compat() {
+        let mut cfg: DnsConfig = serde_yaml::from_str(
+            "enable: true\nlisten: 127.0.0.1:1053\nenhanced-mode: fake-ip\nfake-ip-range: 198.18.0.1/16\n",
+        )
+        .unwrap();
+        assert!(!cfg.fake_ip);
+        cfg.normalize();
+        assert!(cfg.fake_ip);
+
+        let mut redir: DnsConfig = serde_yaml::from_str("enhanced-mode: redir-host\n").unwrap();
+        redir.normalize();
+        assert!(!redir.fake_ip);
     }
 
     #[test]
