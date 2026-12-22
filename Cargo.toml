@@ -1,6 +1,6 @@
 [package]
 name = "clash-rs"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "A Clash-compatible proxy core written in Rust (educational MVP)"
 license = "GPL-3.0"
@@ -11,7 +11,7 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 # 精简特性集：去掉 signal/process 等 Android 上不兼容的模块。
-tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "macros", "sync"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "macros", "sync", "time"] }
 serde = { version = "1", features = ["derive"] }
 serde_yaml = "0.9"
 anyhow = "1"
@@ -25,14 +25,22 @@ aes = "0.8"
 cipher = "0.4"
 
 # key derivation / hashing
+sha2 = "0.10"
 sha1 = "0.10"
 md-5 = "0.10"
 hmac = "0.12"
+
+# TLS（Trojan / VMess-TLS / VLESS-TLS）
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = "0.26"
+webpki-roots = "0.26"
 
 # Android JNI 绑定
 jni = "0.21"
 
 # utilities
+libc = "0.2"
+regex = "1"
 rand = "0.8"
 base64 = "0.22"
 bytes = "1"

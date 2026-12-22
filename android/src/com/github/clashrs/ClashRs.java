@@ -11,6 +11,9 @@ public final class ClashRs {
     /** 传入 Clash YAML 配置字符串，成功返回监听端口，失败返回 -1。 */
     public static native int start(String configYaml);
 
+    /** 同时启动内核并接管 Android VpnService 的 tun fd。 */
+    public static native int startWithTun(String configYaml, int tunFd);
+
     /** 停止内核，返回 0。 */
     public static native int stop();
 

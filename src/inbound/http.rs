@@ -1,4 +1,4 @@
-//! HTTP 入站（CONNECT 隧道，用于 HTTPS 代理）。
+//! HTTP 入站：支持 CONNECT 隧道（HTTPS）与普通 HTTP 绝对 URI 代理。
 
 use std::sync::Arc;
 
@@ -6,7 +6,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 use crate::core::Core;
-use crate::outbound::Target;
+use crate::outbound::{OutboundConn, Target};
 
 pub async fn handle(mut stream: TcpStream, core: Arc<Core>) -> anyhow::Result<()> {
     // 读取请求头直到 "\r\n\r\n"。
@@ -31,35 +31,91 @@ pub async fn handle(mut stream: TcpStream, core: Arc<Core>) -> anyhow::Result<()
     let request_line = lines.next().unwrap_or("");
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or("").to_ascii_uppercase();
-    let target = parts.next().unwrap_or("");
+    let uri = parts.next().unwrap_or("");
+    let version = parts.next().unwrap_or("HTTP/1.1");
+    let src_ip = stream.peer_addr().ok().map(|a| a.ip());
 
-    if method != "CONNECT" {
-        // 第一版仅支持 CONNECT；普通 HTTP GET 返回 405。
+    if method == "CONNECT" {
+        let (host, port) = uri
+            .rsplit_once(':')
+            .ok_or_else(|| anyhow::anyhow!("invalid CONNECT target: {uri}"))?;
+        let port: u16 = port
+            .parse()
+            .map_err(|_| anyhow::anyhow!("invalid port: {port}"))?;
+        let host = host.trim_start_matches('[').trim_end_matches(']');
         stream
-            .write_all(b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\n\r\n")
+            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
             .await?;
-        anyhow::bail!("unsupported http method: {method}");
+        return core
+            .handle(
+                Target {
+                    host: host.to_string(),
+                    port,
+                },
+                stream,
+            )
+            .await;
     }
 
-    let (host, port) = target
-        .rsplit_once(':')
-        .ok_or_else(|| anyhow::anyhow!("invalid CONNECT target: {target}"))?;
-    let port: u16 = port
-        .parse()
-        .map_err(|_| anyhow::anyhow!("invalid port: {port}"))?;
-    // 去掉 IPv6 地址可能的方括号。
-    let host = host.trim_start_matches('[').trim_end_matches(']');
+    // 普通 HTTP 代理：请求行是绝对 URI，需改写为相对路径再转发。
+    let Some((host, port, path)) = parse_http_uri(uri) else {
+        stream
+            .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
+            .await?;
+        anyhow::bail!("unsupported http request: {method} {uri}");
+    };
 
-    stream
-        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-        .await?;
+    let target = Target { host, port };
+    let conn = core.connect_target(&target, src_ip).await?;
+    match conn {
+        OutboundConn::Plain(mut out) => {
+            let rest = &head[request_line.len()..];
+            let rewritten = format!("{method} {path} {version}{rest}");
+            out.write_all(rewritten.as_bytes()).await?;
+            let _ = tokio::io::copy_bidirectional(&mut stream, &mut out).await?;
+            stream.shutdown().await.ok();
+            Ok(())
+        }
+        _ => {
+            // 加密出站（SS/VMess）的普通 HTTP 代理暂不支持；HTTPS 请走 CONNECT。
+            stream
+                .write_all(b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\n\r\n")
+                .await?;
+            anyhow::bail!("plain HTTP over encrypted outbound is not supported")
+        }
+    }
+}
 
-    core.handle(
-        Target {
-            host: host.to_string(),
-            port,
-        },
-        stream,
-    )
-    .await
+fn parse_http_uri(uri: &str) -> Option<(String, u16, String)> {
+    let rest = uri.strip_prefix("http://")?;
+    let (authority, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, "/"),
+    };
+    let (host, port) = if let Some((h, p)) = authority.rsplit_once(':') {
+        (
+            h.trim_start_matches('[').trim_end_matches(']'),
+            p.parse::<u16>().ok()?,
+        )
+    } else {
+        (authority.trim_start_matches('[').trim_end_matches(']'), 80)
+    };
+    Some((host.to_string(), port, path.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_uri() {
+        assert_eq!(
+            parse_http_uri("http://127.0.0.1:8001/foo?a=1"),
+            Some(("127.0.0.1".into(), 8001, "/foo?a=1".into()))
+        );
+        assert_eq!(
+            parse_http_uri("http://example.com"),
+            Some(("example.com".into(), 80, "/".into()))
+        );
+    }
 }

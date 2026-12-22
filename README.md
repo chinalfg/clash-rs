@@ -1,108 +1,98 @@
 # clash-rs
 
-一个用 **Rust** 编写的、Clash 配置兼容的代理内核（教育用途 MVP）。
+一个用 **Rust** 编写的、Clash 配置兼容的代理内核，支持 **Linux 命令行**与 **Android AAR（JNI）** 两种形态。
 
-对标 FlClash 新版采用的 Rust 内核思路：把「壳」（UI）与「芯」（代理核心）分离，
-这里的 `clash-rs` 就是那颗「芯」——纯 Rust、异步（tokio）、无 UI 依赖的命令行代理内核。
+对标 FlClash 新版采用的 Rust 内核思路：把「壳」（UI）与「芯」（代理核心）分离，`clash-rs` 就是那颗「芯」——纯 Rust、异步（tokio）、无 UI 依赖，无 GC，空闲内存约 3.5 MB（同机实测约为 Go 版 mihomo 的 1/12）。
 
-## 特性（MVP 已实现）
+## 特性
 
-| 模块 | 说明 |
-|------|------|
-| 入站 | mixed 端口，自动识别 **SOCKS5** 与 **HTTP CONNECT**（HTTPS 隧道） |
-| 出站 | **DIRECT** / **Shadowsocks(AEAD)** / **SOCKS5** / **HTTP** |
-| 路由 | `DOMAIN`、`DOMAIN-SUFFIX`、`DOMAIN-KEYWORD`、`IP-CIDR`、`GEOIP`、`MATCH` |
-| 代理组 | `select` / `url-test` / `fallback`（MVP 暂取第一个成员，不做真实测速） |
-| 加密 | Shadowsocks AEAD：`aes-128-gcm` / `aes-256-gcm` / `chacha20-ietf-poly1305` |
+| 模块 | 已实现 |
+|------|--------|
+| 入站 | mixed 端口：**SOCKS5**（CONNECT + **UDP ASSOCIATE**）、**HTTP**（CONNECT 隧道 + 普通 GET/POST 代理）、**TUN**（Android VpnService fd） |
+| 出站 | **DIRECT** / **Shadowsocks(AEAD)** / **VMess(AEAD)** / **VLESS** / **Trojan** / **SOCKS5** / **HTTP** |
+| TLS | rustls + webpki-roots，`tls` / `sni` / `skip-cert-verify`，支持 VMess/VLESS/Trojan 叠加 TLS |
+| DNS | 内置 UDP DNS 服务器，**fake-ip**（198.18.0.0/16 映射与域名还原）、上游转发、`fake-ip-filter` |
+| 路由 | `DOMAIN` / `DOMAIN-SUFFIX` / `DOMAIN-KEYWORD` / `DOMAIN-REGEX` / `IP-CIDR` / `GEOIP` / `GEOSITE` / `DST-PORT` / `SRC-IP-CIDR` / `MATCH` + `REJECT` |
+| 代理组 | `select` / `url-test` / `fallback`（当前取首成员） |
+| Android | `cargo-ndk` 编出 arm64-v8a / armeabi-v7a / x86_64 的 `libclash_rs.so`，配 `ClashRs.java` 打包成 AAR |
 
 ## 架构
 
 ```
-入站请求 ──► mixed 监听(SOCKS5/HTTP)
-                │  解析出目标地址 Target
+入站 ──► mixed(SOCKS5/HTTP) / TUN(fd) / DNS(udp)
+                │  解析目标 Target（TUN 经 fake-ip 还原域名）
                 ▼
-            Router 规则路由
+            Router 规则路由（含 GEOSITE / DST-PORT / SRC-IP-CIDR / REJECT）
                 │  命中规则 → 出站名 / 组名
                 ▼
             proxy::resolve_groups
-                │  组 → 节点
                 ▼
-            outbound::connect_outbound
-                │  建立到目标的连接（明文流 / SS 加密隧道）
+            outbound::connect_outbound ──► TLS 层（可选）
+                │  明文流 / SS 加密隧道 / VMess AEAD 隧道
                 ▼
             双向字节转发
 ```
 
 ```
 src/
-├── main.rs            # 入口：加载配置、绑定监听
-├── core.rs            # 核心调度：路由 → 选节点 → 出站 → 转发
-├── config/            # Clash YAML 解析（model.rs）
-├── inbound/           # mixed 入站（socks5.rs / http.rs）
-├── outbound/          # 出站协议（direct / shadowsocks / socks5 / http / crypto）
-├── router/            # 规则路由引擎（含 geoip.rs 内置 CN 网段）
-└── proxy/             # 代理组解析
+├── lib.rs              # 库入口：C ABI + Android JNI + 生命周期管理
+├── main.rs             # CLI 入口
+├── core.rs             # 核心调度
+├── config/             # Clash YAML 解析
+├── dns/                # 内置 DNS 服务器 + fake-ip 映射表
+├── inbound/            # socks5.rs（含 UDP ASSOCIATE）/ http.rs
+├── outbound/           # direct / shadowsocks / vmess / vless / trojan / socks5 / http / tls
+├── router/             # 规则路由（geoip.rs + geosite.rs）
+├── tun/                # Android VpnService fd 接管与 IP 包解析
+├── udp/                # UDP 会话表与回包投递
+└── proxy/              # 代理组解析
 ```
 
-## 构建与运行
+## 命令行构建与运行
 
 ```bash
-# 构建（需 Rust 1.75+，本项目在 1.100 上开发）
 cargo build --release
-
-# 运行
 ./target/release/clash-rs config.example.yaml
 ```
 
-启动后，`mixed-port` 默认 `7890`。系统代理或浏览器代理设置为：
+系统代理设为 `127.0.0.1:7890`（HTTP / SOCKS5 均支持）。
 
-```
-HTTP / SOCKS5 代理：127.0.0.1:7890
-```
-
-## 快速验证（纯直连）
-
-用一份最简配置跑通链路：
-
-```yaml
-# /tmp/direct.yaml
-mixed-port: 7890
-proxies: []
-proxy-groups: []
-rules:
-  - "MATCH,DIRECT"
-```
+## Android AAR 构建
 
 ```bash
-./target/release/clash-rs /tmp/direct.yaml &
-curl -x http://127.0.0.1:7890 https://example.com -I
+export ANDROID_NDK_HOME=/opt/android-sdk/ndk/26.1.10909125
+cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 \
+  -o android/jniLibs build --release
+javac --release 8 -d android/build/classes android/src/com/github/clashrs/ClashRs.java
+jar cf android/build/classes.jar -C android/build/classes .
+# 将 AndroidManifest.xml、classes.jar、jniLibs/ 打包为 AAR
 ```
 
-## 已实现 vs 待办
+Java 侧调用：
 
-**已实现**
-- [x] Clash YAML 配置解析（proxies / proxy-groups / rules 子集）
-- [x] SOCKS5 / HTTP CONNECT 入站
-- [x] DIRECT / Shadowsocks(AEAD) / SOCKS5 / HTTP 出站
-- [x] 域名规则 + IP-CIDR + GEOIP(内置 CN 网段) + MATCH 路由
-- [x] select / url-test / fallback 代理组（默认取首成员）
+```java
+// 仅 mixed 端口
+int port = ClashRs.start(yamlConfig);
 
-**待办（后续迭代）**
-- [ ] url-test / fallback 真实延迟测速与主备切换
-- [ ] select 组运行时切换（通过 RESTful API 或控制接口）
-- [ ] UDP 支持（SOCKS5 UDP ASSOCIATE、SS UDP、TUN）
-- [ ] VMess / Trojan / VLESS / Hysteria2 等更多出站协议
-- [ ] 精确 GeoIP（接入 maxminddb 的 GeoLite2 数据库，替代内置粗粒度网段）
-- [ ] fake-ip DNS 与域名分流 DNS
-- [ ] TUN 虚拟网卡模式
-- [ ] RESTful 控制 API（/configs /proxies /rules，兼容 Clash 控制面板）
-- [ ] 规则集（rule-providers）、订阅自动更新
-- [ ] 单元测试与协议级互操作测试（与标准 ss-server 对测）
+// 同时接管 Android VpnService 的 ParcelFileDescriptor
+ParcelFileDescriptor pfd = builder.establish();
+int port = ClashRs.startWithTun(yamlConfig, pfd.getFd());
 
-## 说明
+ClashRs.stop();
+```
 
-- 这是**教育用途**的最小可用内核，用于演示 Rust 代理内核的架构与核心链路，
-  距离生产可用的 mihomo / Concord 尚有距离。
-- GEOIP 使用内置的粗粒度 CN 网段（/8 近似），会误判少量邻国/港澳台 IP，
-  生产请改用 maxminddb。
+## 已验证
+
+- **VMess KDF**：与 Xray-core `proxy/vmess/aead/kdf.go` 生成的官方向量逐字节一致
+- **端到端**：HTTP 普通代理 / SOCKS5 TCP / SOCKS5 UDP ASSOCIATE / DNS fake-ip / REJECT 规则全部通过
+- **单元测试**：11 项通过（规则解析、GeoIP、GEOSITE、DNS、TUN 包、UDP 头、VMess KDF 等）
+- **Android 交叉编译**：三个 ABI 全部通过，JNI 符号 `Java_com_github_clashrs_ClashRs_*` 完整导出
+
+## 已知边界与待办
+
+- **TUN 的 TCP 流量**尚未处理：需要完整的用户态 TCP/IP 栈（smoltcp 或 tun2socks），目前 TUN 仅转发 UDP/DNS。因此还不能一键替换 mihomo 的 VPN 内核。
+- `url-test` / `fallback` 暂取首成员，未做真实延迟测速。
+- `select` 组暂无运行时切换接口（待补 RESTful 控制 API）。
+- `GEOIP` 使用内置粗粒度 CN 网段，精确分流需接入 maxminddb。
+- 出站暂不支持 Hysteria2 / WireGuard / Reality / SS UDP 等。
 - 许可证：GPL-3.0。

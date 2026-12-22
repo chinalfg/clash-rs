@@ -2,18 +2,21 @@
 //!
 //! 提供两层能力：
 //! - Rust 侧：`start_file_blocking` / `config::Config::from_str`
-//! - C ABI 侧：`clashrs_start` / `clashrs_stop` / `clashrs_version`，
-//!   供 Android（JNI）等宿主加载 `.so` 后调用。
+//! - C ABI 侧：`clashrs_start` / `clashrs_stop` / `clashrs_attach_tun` / `clashrs_version`
+//! - Android JNI 侧：`com.github.clashrs.ClashRs` 的 native 方法
 
 pub mod config;
 pub mod core;
+pub mod dns;
 pub mod inbound;
 pub mod outbound;
 pub mod proxy;
 pub mod router;
+pub mod tun;
+pub mod udp;
 
-use std::os::raw::c_char;
 use std::ffi::CStr;
+use std::os::raw::c_char;
 use std::sync::{Arc, Mutex};
 
 use tokio::sync::watch;
@@ -21,6 +24,9 @@ use tokio::sync::watch;
 /// 运行中实例的状态（用于停止与重启）。
 struct RuntimeState {
     shutdown: watch::Sender<bool>,
+    tun_shutdown: Option<watch::Sender<bool>>,
+    rt: Arc<tokio::runtime::Runtime>,
+    core: Arc<core::Core>,
     thread: std::thread::JoinHandle<()>,
 }
 
@@ -40,6 +46,18 @@ pub extern "C" fn clashrs_start(config_yaml: *const c_char) -> i32 {
         Ok(port) => port as i32,
         Err(e) => {
             tracing::error!("clashrs_start failed: {e:#}");
+            -1
+        }
+    }
+}
+
+/// 接管 Android VpnService 的 tun fd，成功返回 0。
+#[no_mangle]
+pub extern "C" fn clashrs_attach_tun(fd: i32) -> i32 {
+    match attach_tun_inner(fd) {
+        Ok(()) => 0,
+        Err(e) => {
+            tracing::error!("clashrs_attach_tun failed: {e:#}");
             -1
         }
     }
@@ -65,23 +83,31 @@ pub fn start_file_blocking(path: &str) -> anyhow::Result<()> {
 }
 
 fn start_inner(yaml: &str) -> anyhow::Result<u16> {
-    // 先停止旧实例，避免端口冲突。
     stop_inner();
 
     let cfg = config::Config::from_str(yaml)?;
     let port = cfg.mixed_port;
     let bind_host = if cfg.allow_lan { "0.0.0.0" } else { "127.0.0.1" };
 
-    let (shutdown, rx) = watch::channel(false);
-    let thread = std::thread::spawn(move || {
-        let rt = match tokio::runtime::Runtime::new() {
-            Ok(rt) => rt,
+    let rt = Arc::new(tokio::runtime::Runtime::new()?);
+    let dns_state = if cfg.dns.enable {
+        match rt.block_on(async { dns::start(cfg.dns.clone()).await }) {
+            Ok((state, _handle)) => Some(state),
             Err(e) => {
-                tracing::error!("tokio runtime init failed: {e:#}");
-                return;
+                tracing::warn!("dns init failed: {e:#}");
+                None
             }
-        };
-        rt.block_on(async move {
+        }
+    } else {
+        None
+    };
+    let core = Arc::new(core::Core::new(cfg, dns_state));
+
+    let (shutdown, rx) = watch::channel(false);
+    let rt_clone = rt.clone();
+    let core_clone = core.clone();
+    let thread = std::thread::spawn(move || {
+        rt_clone.block_on(async move {
             let listener = match tokio::net::TcpListener::bind((bind_host, port)).await {
                 Ok(l) => l,
                 Err(e) => {
@@ -89,21 +115,42 @@ fn start_inner(yaml: &str) -> anyhow::Result<u16> {
                     return;
                 }
             };
-            let core = Arc::new(core::Core::new(cfg));
             tracing::info!("clash-rs listening on {bind_host}:{port}");
-            if let Err(e) = inbound::serve_with_shutdown(listener, core, rx).await {
+            if let Err(e) = inbound::serve_with_shutdown(listener, core_clone, rx).await {
                 tracing::warn!("inbound stopped: {e:#}");
             }
         });
     });
 
-    *STATE.lock().unwrap() = Some(RuntimeState { shutdown, thread });
+    *STATE.lock().unwrap() = Some(RuntimeState {
+        shutdown,
+        tun_shutdown: None,
+        rt,
+        core,
+        thread,
+    });
     Ok(port)
+}
+
+fn attach_tun_inner(fd: i32) -> anyhow::Result<()> {
+    let mut guard = STATE.lock().unwrap();
+    let state = guard
+        .as_mut()
+        .ok_or_else(|| anyhow::anyhow!("core not running"))?;
+    let (tx, rx) = watch::channel(false);
+    let _enter = state.rt.enter();
+    tun::attach(fd, state.core.clone(), rx)?;
+    drop(_enter);
+    state.tun_shutdown = Some(tx);
+    Ok(())
 }
 
 fn stop_inner() {
     if let Some(state) = STATE.lock().unwrap().take() {
         let _ = state.shutdown.send(true);
+        if let Some(tun_tx) = state.tun_shutdown {
+            let _ = tun_tx.send(true);
+        }
         let _ = state.thread.join();
     }
 }
@@ -114,9 +161,20 @@ fn run_blocking(cfg: config::Config) -> anyhow::Result<()> {
     let bind_host = if cfg.allow_lan { "0.0.0.0" } else { "127.0.0.1" };
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async move {
+        let dns_state = if cfg.dns.enable {
+            match dns::start(cfg.dns.clone()).await {
+                Ok((state, _handle)) => Some(state),
+                Err(e) => {
+                    tracing::warn!("dns init failed: {e:#}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let listener = tokio::net::TcpListener::bind((bind_host, port)).await?;
         tracing::info!("clash-rs listening on {bind_host}:{port} (mode={mode})");
-        let core = Arc::new(core::Core::new(cfg));
+        let core = Arc::new(core::Core::new(cfg, dns_state));
         inbound::serve(listener, core).await
     })
 }
@@ -145,6 +203,32 @@ mod android_jni {
             Ok(port) => port as jint,
             Err(e) => {
                 tracing::error!("JNI start failed: {e:#}");
+                -1
+            }
+        }
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_com_github_clashrs_ClashRs_startWithTun(
+        mut env: JNIEnv<'_>,
+        _class: JClass<'_>,
+        config: JString<'_>,
+        tun_fd: jint,
+    ) -> jint {
+        let yaml = match env.get_string(&config) {
+            Ok(s) => s.to_string_lossy().to_string(),
+            Err(e) => {
+                tracing::error!("JNI get_string failed: {e}");
+                return -1;
+            }
+        };
+        match super::start_inner(&yaml).and_then(|port| {
+            super::attach_tun_inner(tun_fd)?;
+            Ok(port)
+        }) {
+            Ok(port) => port as jint,
+            Err(e) => {
+                tracing::error!("JNI startWithTun failed: {e:#}");
                 -1
             }
         }

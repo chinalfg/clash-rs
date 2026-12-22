@@ -1,13 +1,28 @@
-# clash-rs 示例配置（Clash 格式的子集）
-# 用法：clash-rs config.example.yaml
+# clash-rs 示例配置（Clash 格式子集）
+# 用法：./target/release/clash-rs config.example.yaml
 
 mixed-port: 7890
 allow-lan: false
 mode: rule
 
+# 内置 DNS（fake-ip 模式，供 VPN/TUN 与域名还原使用）
+dns:
+  enable: true
+  listen: 127.0.0.1:1053
+  fake-ip: true
+  fake-ip-range: 198.18.0.1/16
+  nameserver:
+    - "223.5.5.5:53"
+    - "119.29.29.29:53"
+  fallback:
+    - "8.8.8.8:53"
+  fake-ip-filter:
+    - "+.lan"
+    - "localhost"
+
 # 出站代理节点
 proxies:
-  # Shadowsocks 节点（AEAD）
+  # Shadowsocks（AEAD）
   - name: "ss-hk"
     type: ss
     server: "1.2.3.4"
@@ -15,13 +30,39 @@ proxies:
     cipher: aes-256-gcm
     password: "your-password-here"
 
+  # VMess（AEAD，KDF 与 Xray 官方一致）
+  - name: "vmess-01"
+    type: vmess
+    server: "1.2.3.4"
+    port: 443
+    uuid: "b831381d-6324-4d53-ad4f-8cda48b30811"
+    security: auto          # auto / aes-128-gcm / chacha20-poly1305 / none
+    tls: true
+    skip-cert-verify: false
+
+  # VLESS（无 flow，可叠加 TLS）
+  - name: "vless-01"
+    type: vless
+    server: "1.2.3.4"
+    port: 443
+    uuid: "b831381d-6324-4d53-ad4f-8cda48b30811"
+    tls: true
+    skip-cert-verify: false
+
+  # Trojan（必须 TLS）
+  - name: "trojan-01"
+    type: trojan
+    server: "1.2.3.4"
+    port: 443
+    password: "your-password-here"
+    sni: "example.com"
+    skip-cert-verify: false
+
   # SOCKS5 上游代理
   - name: "socks5-relay"
     type: socks5
     server: "127.0.0.1"
     port: 1080
-    # username: "user"
-    # password: "pass"
 
   # HTTP 上游代理
   - name: "http-relay"
@@ -34,15 +75,22 @@ proxy-groups:
   - name: "PROXY"
     type: select
     proxies:
+      - "vmess-01"
+      - "vless-01"
+      - "trojan-01"
       - "ss-hk"
       - "socks5-relay"
 
-# 路由规则（自上而下匹配，命中即停止）
+# 路由规则（自上而下匹配，命中即停止；支持 REJECT）
 rules:
+  - "DOMAIN-SUFFIX,localhost,DIRECT"
+  - "IP-CIDR,127.0.0.0/8,DIRECT,no-resolve"
+  - "SRC-IP-CIDR,192.168.1.0/24,DIRECT"
+  - "DST-PORT,53,DIRECT"
+  - "GEOSITE,ads,REJECT"
+  - "DOMAIN-SUFFIX,reject.local,REJECT"
+  - "GEOSITE,cn,DIRECT"
+  - "GEOIP,CN,DIRECT"
   - "DOMAIN-SUFFIX,google.com,PROXY"
   - "DOMAIN-SUFFIX,youtube.com,PROXY"
-  - "DOMAIN-KEYWORD,telegram,PROXY"
-  - "DOMAIN,localhost,DIRECT"
-  - "IP-CIDR,127.0.0.0/8,DIRECT,no-resolve"
-  - "GEOIP,CN,DIRECT"
   - "MATCH,PROXY"
