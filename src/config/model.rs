@@ -246,6 +246,27 @@ pub enum Proxy {
         #[serde(default)]
         udp: bool,
     },
+    /// Hysteria2（QUIC + HTTP/3 认证）。
+    #[serde(rename = "hysteria2", alias = "hy2")]
+    Hysteria2 {
+        name: String,
+        server: String,
+        port: u16,
+        #[serde(default)]
+        password: String,
+        #[serde(default)]
+        sni: Option<String>,
+        #[serde(default)]
+        obfs: Option<String>,
+        #[serde(alias = "obfs-password", default)]
+        obfs_password: Option<String>,
+        #[serde(alias = "skip-cert-verify", default)]
+        skip_cert_verify: bool,
+        #[serde(default)]
+        up: Option<String>,
+        #[serde(default)]
+        down: Option<String>,
+    },
     /// 暂不支持的协议类型：保留名称以便界面展示，选中时给出明确错误。
     Unsupported { name: String, kind: String },
 }
@@ -301,6 +322,7 @@ impl Proxy {
             | Proxy::Vmess { name, .. }
             | Proxy::Vless { name, .. }
             | Proxy::Trojan { name, .. }
+            | Proxy::Hysteria2 { name, .. }
             | Proxy::Unsupported { name, .. } => name,
         }
     }

@@ -2,6 +2,7 @@
 
 pub mod crypto;
 pub mod direct;
+pub mod hysteria2;
 pub mod http;
 pub mod shadowsocks;
 pub mod socks5;
@@ -33,6 +34,7 @@ pub enum ProxyStream {
     Tcp(TcpStream),
     Tls(tokio_rustls::client::TlsStream<TcpStream>),
     Meta(meta_protocol::BoxStream),
+    Quic(hysteria2::QuicStream),
 }
 
 impl AsyncRead for ProxyStream {
@@ -45,6 +47,7 @@ impl AsyncRead for ProxyStream {
             Self::Tcp(s) => Pin::new(s).poll_read(cx, buf),
             Self::Tls(s) => Pin::new(s).poll_read(cx, buf),
             Self::Meta(s) => Pin::new(s).poll_read(cx, buf),
+            Self::Quic(s) => Pin::new(s).poll_read(cx, buf),
         }
     }
 }
@@ -59,6 +62,7 @@ impl AsyncWrite for ProxyStream {
             Self::Tcp(s) => Pin::new(s).poll_write(cx, buf),
             Self::Tls(s) => Pin::new(s).poll_write(cx, buf),
             Self::Meta(s) => Pin::new(s).poll_write(cx, buf),
+            Self::Quic(s) => Pin::new(s).poll_write(cx, buf),
         }
     }
 
@@ -67,6 +71,7 @@ impl AsyncWrite for ProxyStream {
             Self::Tcp(s) => Pin::new(s).poll_flush(cx),
             Self::Tls(s) => Pin::new(s).poll_flush(cx),
             Self::Meta(s) => Pin::new(s).poll_flush(cx),
+            Self::Quic(s) => Pin::new(s).poll_flush(cx),
         }
     }
 
@@ -75,6 +80,7 @@ impl AsyncWrite for ProxyStream {
             Self::Tcp(s) => Pin::new(s).poll_shutdown(cx),
             Self::Tls(s) => Pin::new(s).poll_shutdown(cx),
             Self::Meta(s) => Pin::new(s).poll_shutdown(cx),
+            Self::Quic(s) => Pin::new(s).poll_shutdown(cx),
         }
     }
 }
@@ -364,6 +370,34 @@ pub async fn connect_outbound(proxy: &Proxy, target: &Target) -> anyhow::Result<
                 skip_cert_verify: *skip_cert_verify,
             };
             Ok(OutboundConn::Plain(trojan::connect(&node, target).await?))
+        }
+        Proxy::Hysteria2 {
+            server,
+            port,
+            password,
+            sni,
+            obfs,
+            obfs_password,
+            down,
+            ..
+        } => {
+            if let Some(o) = obfs.as_deref().filter(|o| !o.is_empty()) {
+                if !o.eq_ignore_ascii_case("salamander") {
+                    anyhow::bail!("unsupported hysteria2 obfs: {o}");
+                }
+            }
+            let node = hysteria2::Hysteria2Node {
+                server: server.clone(),
+                port: *port,
+                password: password.clone(),
+                sni: sni.clone(),
+                obfs: obfs.clone(),
+                obfs_password: obfs_password.clone(),
+                down: down.clone(),
+            };
+            Ok(OutboundConn::Plain(ProxyStream::Quic(
+                hysteria2::connect(&node, target).await?,
+            )))
         }
         Proxy::Unsupported { name, kind } => {
             anyhow::bail!("unsupported proxy protocol: {name} ({kind})")

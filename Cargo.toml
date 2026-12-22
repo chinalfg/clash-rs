@@ -83,6 +83,13 @@ webpki-roots = "0.26"
 meta-config.workspace = true
 meta-protocol.workspace = true
 
+# Hysteria2 (QUIC + HTTP/3 + Salamander obfs)
+quinn = "0.11"
+h3 = "0.0.9"
+h3-quinn = "0.0.12"
+http = "1"
+blake2 = "0.10"
+
 # 用户态 TCP/IP 栈（TUN 上的 TCP 流量）
 smoltcp = { version = "0.14", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "socket-tcp"] }
 

@@ -215,6 +215,7 @@ impl Core {
                 Proxy::Vmess { .. } => "VMess",
                 Proxy::Vless { .. } => "VLESS",
                 Proxy::Trojan { .. } => "Trojan",
+                Proxy::Hysteria2 { .. } => "Hysteria2",
                 Proxy::Unsupported { kind, .. } => kind.as_str(),
             };
             map.insert(
