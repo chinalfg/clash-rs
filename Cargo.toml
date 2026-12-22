@@ -1,6 +1,6 @@
 [package]
 name = "clash-rs"
-version = "0.5.0"
+version = "0.5.2"
 edition = "2021"
 description = "A Clash-compatible proxy core written in Rust"
 license = "GPL-3.0-only"
@@ -10,7 +10,7 @@ members = ["vendor/meta-config", "vendor/meta-protocol"]
 resolver = "2"
 
 [workspace.package]
-version = "0.5.0"
+version = "0.5.2"
 edition = "2024"
 rust-version = "1.93"
 license = "GPL-3.0-only"
@@ -89,6 +89,10 @@ h3 = "0.0.9"
 h3-quinn = "0.0.12"
 http = "1"
 blake2 = "0.10"
+
+# RULE-SET / rule-providers（MRS 与远程规则集下载）
+zstd = "0.13"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "blocking"] }
 
 # 用户态 TCP/IP 栈（TUN 上的 TCP 流量）
 smoltcp = { version = "0.14", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "socket-tcp"] }

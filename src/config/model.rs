@@ -26,6 +26,9 @@ pub struct Config {
     pub proxy_groups: Vec<ProxyGroup>,
     /// 路由规则。
     pub rules: Vec<Rule>,
+    /// RULE-SET 规则集来源（本地文件或远程下载）。
+    #[serde(alias = "rule-providers", default)]
+    pub rule_providers: HashMap<String, RuleProviderConfig>,
     /// 内置 DNS 配置。
     #[serde(default)]
     pub dns: crate::dns::DnsConfig,
@@ -57,6 +60,7 @@ impl Default for Config {
             proxies: Vec::new(),
             proxy_groups: Vec::new(),
             rules: Vec::new(),
+            rule_providers: HashMap::new(),
             dns: Default::default(),
             external_controller: None,
             secret: None,
@@ -246,6 +250,9 @@ pub enum Proxy {
         #[serde(default)]
         udp: bool,
     },
+    /// DNS Hijack 特殊出站（配合 DST-PORT,53 规则交由内置 DNS 处理）。
+    #[serde(rename = "dns")]
+    Dns { name: String },
     /// Hysteria2（QUIC + HTTP/3 认证）。
     #[serde(rename = "hysteria2", alias = "hy2")]
     Hysteria2 {
@@ -266,6 +273,29 @@ pub enum Proxy {
         up: Option<String>,
         #[serde(default)]
         down: Option<String>,
+    },
+    /// TuIC v5（QUIC + TLS Exporter 认证）。
+    #[serde(rename = "tuic")]
+    Tuic {
+        name: String,
+        server: String,
+        port: u16,
+        #[serde(default)]
+        uuid: String,
+        #[serde(default)]
+        password: String,
+        #[serde(default)]
+        token: Option<String>,
+        #[serde(default)]
+        sni: Option<String>,
+        #[serde(default)]
+        alpn: Vec<String>,
+        #[serde(alias = "skip-cert-verify", default)]
+        skip_cert_verify: bool,
+        #[serde(alias = "udp-relay-mode", default)]
+        udp_relay_mode: Option<String>,
+        #[serde(alias = "congestion-control", default)]
+        congestion_control: Option<String>,
     },
     /// 暂不支持的协议类型：保留名称以便界面展示，选中时给出明确错误。
     Unsupported { name: String, kind: String },
@@ -322,7 +352,9 @@ impl Proxy {
             | Proxy::Vmess { name, .. }
             | Proxy::Vless { name, .. }
             | Proxy::Trojan { name, .. }
+            | Proxy::Dns { name }
             | Proxy::Hysteria2 { name, .. }
+            | Proxy::Tuic { name, .. }
             | Proxy::Unsupported { name, .. } => name,
         }
     }
@@ -409,6 +441,40 @@ impl ProxyGroup {
     }
 }
 
+/// 规则集来源定义（rule-providers）。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct RuleProviderConfig {
+    /// http / file / inline。
+    #[serde(rename = "type")]
+    pub kind: String,
+    /// domain / ipcidr / classical。
+    pub behavior: String,
+    /// yaml / text / mrs。
+    pub format: String,
+    pub url: Option<String>,
+    pub path: Option<String>,
+    pub interval: Option<u64>,
+    pub proxy: Option<String>,
+    /// inline 类型直接内嵌的规则条目。
+    pub payload: Vec<String>,
+}
+
+impl Default for RuleProviderConfig {
+    fn default() -> Self {
+        Self {
+            kind: "file".to_string(),
+            behavior: "domain".to_string(),
+            format: "yaml".to_string(),
+            url: None,
+            path: None,
+            interval: None,
+            proxy: None,
+            payload: Vec::new(),
+        }
+    }
+}
+
 /// 规则类型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RuleKind {
@@ -421,6 +487,8 @@ pub enum RuleKind {
     GeoSite,
     DstPort,
     SrcIpCidr,
+    /// RULE-SET,<provider>,<target>。
+    RuleSet,
     Match,
     /// 无法识别的规则类型（加载时跳过）。
     Unknown,
@@ -485,6 +553,7 @@ impl FromStr for Rule {
             "GEOSITE" => RuleKind::GeoSite,
             "DST-PORT" => RuleKind::DstPort,
             "SRC-IP-CIDR" => RuleKind::SrcIpCidr,
+            "RULE-SET" => RuleKind::RuleSet,
             "MATCH" => RuleKind::Match,
             _ => RuleKind::Unknown,
         };
@@ -692,5 +761,34 @@ proxy-groups:
         assert_eq!(r.kind, RuleKind::IpCidr);
         assert_eq!(r.target, "DIRECT");
         assert!(r.cidr.is_some());
+    }
+
+    #[test]
+    fn parse_rule_set_and_dns_outbound() {
+        let text = r#"
+proxies:
+  - { name: DNS_Hijack, type: dns }
+rules:
+  - "DST-PORT,53,DNS_Hijack"
+  - "RULE-SET,广告域名,广告出口"
+  - "RULE-SET,cn_ip,国内直连,no-resolve"
+  - "MATCH,漏网之鱼"
+rule-providers:
+  广告域名:
+    type: http
+    behavior: domain
+    format: mrs
+    path: ./rule_provider/ads.mrs
+    url: https://example.com/ads.mrs
+"#;
+        let cfg = Config::from_str(text).unwrap();
+        assert!(matches!(cfg.proxies[0], Proxy::Dns { .. }));
+        assert_eq!(cfg.rules[1].kind, RuleKind::RuleSet);
+        assert_eq!(cfg.rules[1].payload, "广告域名");
+        assert_eq!(cfg.rules[1].target, "广告出口");
+        assert_eq!(cfg.rules[2].kind, RuleKind::RuleSet);
+        let provider = cfg.rule_providers.get("广告域名").unwrap();
+        assert_eq!(provider.format, "mrs");
+        assert_eq!(provider.behavior, "domain");
     }
 }

@@ -103,7 +103,10 @@ impl Core {
             .into_iter()
             .map(|g| (g.name().to_string(), g))
             .collect();
-        let router = Router::new(cfg.rules);
+        let providers = Arc::new(crate::router::rule_provider::RuleProviderStore::new());
+        let home_dir = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+        crate::router::rule_provider::load_providers(&cfg.rule_providers, &providers, &home_dir);
+        let router = Router::with_providers(cfg.rules, providers);
         let selected = groups
             .iter()
             .map(|(name, g)| {
@@ -215,7 +218,9 @@ impl Core {
                 Proxy::Vmess { .. } => "VMess",
                 Proxy::Vless { .. } => "VLESS",
                 Proxy::Trojan { .. } => "Trojan",
+                Proxy::Dns { .. } => "Dns",
                 Proxy::Hysteria2 { .. } => "Hysteria2",
+                Proxy::Tuic { .. } => "TuIC",
                 Proxy::Unsupported { kind, .. } => kind.as_str(),
             };
             map.insert(
@@ -259,6 +264,7 @@ impl Core {
                     RuleKind::GeoSite => "GEOSITE",
                     RuleKind::DstPort => "DST-PORT",
                     RuleKind::SrcIpCidr => "SRC-IP-CIDR",
+                    RuleKind::RuleSet => "RULE-SET",
                     RuleKind::Match => "MATCH",
                     RuleKind::Unknown => "UNKNOWN",
                 };

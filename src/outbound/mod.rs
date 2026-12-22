@@ -3,6 +3,7 @@
 pub mod crypto;
 pub mod direct;
 pub mod hysteria2;
+pub mod tuic;
 pub mod http;
 pub mod shadowsocks;
 pub mod socks5;
@@ -35,6 +36,7 @@ pub enum ProxyStream {
     Tls(tokio_rustls::client::TlsStream<TcpStream>),
     Meta(meta_protocol::BoxStream),
     Quic(hysteria2::QuicStream),
+    Tuic(tuic::TuicStream),
 }
 
 impl AsyncRead for ProxyStream {
@@ -48,6 +50,7 @@ impl AsyncRead for ProxyStream {
             Self::Tls(s) => Pin::new(s).poll_read(cx, buf),
             Self::Meta(s) => Pin::new(s).poll_read(cx, buf),
             Self::Quic(s) => Pin::new(s).poll_read(cx, buf),
+            Self::Tuic(s) => Pin::new(s).poll_read(cx, buf),
         }
     }
 }
@@ -63,6 +66,7 @@ impl AsyncWrite for ProxyStream {
             Self::Tls(s) => Pin::new(s).poll_write(cx, buf),
             Self::Meta(s) => Pin::new(s).poll_write(cx, buf),
             Self::Quic(s) => Pin::new(s).poll_write(cx, buf),
+            Self::Tuic(s) => Pin::new(s).poll_write(cx, buf),
         }
     }
 
@@ -72,6 +76,7 @@ impl AsyncWrite for ProxyStream {
             Self::Tls(s) => Pin::new(s).poll_flush(cx),
             Self::Meta(s) => Pin::new(s).poll_flush(cx),
             Self::Quic(s) => Pin::new(s).poll_flush(cx),
+            Self::Tuic(s) => Pin::new(s).poll_flush(cx),
         }
     }
 
@@ -81,6 +86,7 @@ impl AsyncWrite for ProxyStream {
             Self::Tls(s) => Pin::new(s).poll_shutdown(cx),
             Self::Meta(s) => Pin::new(s).poll_shutdown(cx),
             Self::Quic(s) => Pin::new(s).poll_shutdown(cx),
+            Self::Tuic(s) => Pin::new(s).poll_shutdown(cx),
         }
     }
 }
@@ -206,6 +212,8 @@ pub enum OutboundConn {
     Shadowsocks(shadowsocks::SsConn),
     Shadowsocks2022(ss2022::Ss2022Conn),
     Vmess(vmess::VmessConn),
+    /// `type: dns` 出站：把 TCP:53 的 DNS 查询交给内置 DNS 或上游 DNS。
+    DnsHijack,
 }
 
 impl OutboundConn {
@@ -226,10 +234,55 @@ impl OutboundConn {
             OutboundConn::Shadowsocks(ss) => ss.relay(client).await,
             OutboundConn::Shadowsocks2022(ss) => ss.relay(client).await,
             OutboundConn::Vmess(vm) => vm.relay(client).await,
+            OutboundConn::DnsHijack => relay_dns_hijack(client).await,
         };
         crate::core::TRAFFIC.conn_close();
         result
     }
+}
+
+/// TCP DNS 查询（2 字节长度前缀）转发到内置 DNS 监听，失败时退回公共 DNS。
+async fn relay_dns_hijack<C>(mut client: C) -> anyhow::Result<()>
+where
+    C: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let sock = tokio::net::UdpSocket::bind("0.0.0.0:0").await?;
+    let upstreams = ["127.0.0.1:1053", "223.5.5.5:53"];
+    loop {
+        let mut len_buf = [0u8; 2];
+        if client.read_exact(&mut len_buf).await.is_err() {
+            break;
+        }
+        let len = u16::from_be_bytes(len_buf) as usize;
+        if len == 0 {
+            break;
+        }
+        let mut query = vec![0u8; len];
+        client.read_exact(&mut query).await?;
+        let mut answered = false;
+        for up in upstreams {
+            if sock.send_to(&query, up).await.is_err() {
+                continue;
+            }
+            let mut resp = vec![0u8; 65535];
+            if let Ok(Ok((n, _))) = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                sock.recv_from(&mut resp),
+            )
+            .await
+            {
+                client.write_all(&(n as u16).to_be_bytes()).await?;
+                client.write_all(&resp[..n]).await?;
+                answered = true;
+                break;
+            }
+        }
+        if !answered {
+            break;
+        }
+    }
+    Ok(())
 }
 
 /// 根据节点配置建立到目标地址的出站连接。
@@ -238,6 +291,7 @@ pub async fn connect_outbound(proxy: &Proxy, target: &Target) -> anyhow::Result<
         Proxy::Direct { .. } => Ok(OutboundConn::Plain(ProxyStream::Tcp(
             direct::connect(target).await?,
         ))),
+        Proxy::Dns { .. } => Ok(OutboundConn::DnsHijack),
         Proxy::Shadowsocks {
             server,
             port,
@@ -397,6 +451,31 @@ pub async fn connect_outbound(proxy: &Proxy, target: &Target) -> anyhow::Result<
             };
             Ok(OutboundConn::Plain(ProxyStream::Quic(
                 hysteria2::connect(&node, target).await?,
+            )))
+        }
+        Proxy::Tuic {
+            server,
+            port,
+            uuid,
+            password,
+            token,
+            sni,
+            alpn,
+            skip_cert_verify,
+            ..
+        } => {
+            let node = tuic::TuicNode {
+                server: server.clone(),
+                port: *port,
+                uuid: uuid.clone(),
+                password: password.clone(),
+                token: token.clone(),
+                sni: sni.clone(),
+                alpn: alpn.clone(),
+                skip_cert_verify: *skip_cert_verify,
+            };
+            Ok(OutboundConn::Plain(ProxyStream::Tuic(
+                tuic::connect(&node, target).await?,
             )))
         }
         Proxy::Unsupported { name, kind } => {

@@ -2,8 +2,10 @@
 
 pub mod geoip;
 pub mod geosite;
+pub mod rule_provider;
 
 use std::net::IpAddr;
+use std::sync::Arc;
 
 use regex::Regex;
 
@@ -21,10 +23,19 @@ pub struct Router {
     rules: Vec<Rule>,
     /// 未命中任何规则时的兜底目标（默认 DIRECT）。
     default_target: String,
+    /// RULE-SET 规则集仓库。
+    providers: Arc<rule_provider::RuleProviderStore>,
 }
 
 impl Router {
     pub fn new(rules: Vec<Rule>) -> Self {
+        Self::with_providers(rules, Arc::new(rule_provider::RuleProviderStore::new()))
+    }
+
+    pub fn with_providers(
+        rules: Vec<Rule>,
+        providers: Arc<rule_provider::RuleProviderStore>,
+    ) -> Self {
         let default_target = rules
             .last()
             .filter(|r| r.kind == RuleKind::Match)
@@ -33,7 +44,12 @@ impl Router {
         Self {
             rules,
             default_target,
+            providers,
         }
+    }
+
+    pub fn providers(&self) -> &Arc<rule_provider::RuleProviderStore> {
+        &self.providers
     }
 
     /// 返回全部规则（供 external-controller 的 /rules 使用）。
@@ -45,7 +61,7 @@ impl Router {
     pub async fn route(&self, ctx: &RouteContext<'_>) -> String {
         let host_lower = ctx.host.to_ascii_lowercase();
         for rule in &self.rules {
-            if rule_matches(rule, &host_lower, ctx).await {
+            if rule_matches(rule, &host_lower, ctx, &self.providers).await {
                 return rule.target.clone();
             }
         }
@@ -53,7 +69,12 @@ impl Router {
     }
 }
 
-async fn rule_matches(rule: &Rule, host: &str, ctx: &RouteContext<'_>) -> bool {
+async fn rule_matches(
+    rule: &Rule,
+    host: &str,
+    ctx: &RouteContext<'_>,
+    providers: &Arc<rule_provider::RuleProviderStore>,
+) -> bool {
     match rule.kind {
         RuleKind::Domain => host == rule.payload.to_ascii_lowercase(),
         RuleKind::DomainSuffix => {
@@ -95,6 +116,7 @@ async fn rule_matches(rule: &Rule, host: &str, ctx: &RouteContext<'_>) -> bool {
             (Some(ip), Some(cidr)) => cidr.contains(ip),
             _ => false,
         },
+        RuleKind::RuleSet => providers.matches(&rule.payload, ctx, host).await,
         RuleKind::Match => true,
         RuleKind::Unknown => false,
     }

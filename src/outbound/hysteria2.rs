@@ -19,7 +19,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use super::Target;
 
 #[derive(Debug)]
-struct NoCertVerify;
+pub(crate) struct NoCertVerify;
 
 impl ServerCertVerifier for NoCertVerify {
     fn verify_server_cert(
@@ -136,7 +136,7 @@ pub struct Hysteria2Node {
     pub down: Option<String>,
 }
 
-fn default_provider() -> Arc<rustls::crypto::CryptoProvider> {
+pub(crate) fn default_provider() -> Arc<rustls::crypto::CryptoProvider> {
     #[allow(deprecated)]
     Arc::new(rustls::crypto::ring::default_provider())
 }
