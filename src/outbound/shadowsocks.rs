@@ -72,14 +72,17 @@ impl SsConn {
     }
 
     /// 在客户端与 SS 隧道之间做加密双向转发。
-    pub async fn relay(self, client: TcpStream) -> anyhow::Result<()> {
+    pub async fn relay<C>(self, client: C) -> anyhow::Result<()>
+    where
+        C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
         let SsConn {
             stream,
             cipher,
             mut enc,
             mut dec,
         } = self;
-        let (mut client_r, mut client_w) = client.into_split();
+        let (mut client_r, mut client_w) = tokio::io::split(client);
         let (mut ss_r, mut ss_w) = stream.into_split();
 
         // 客户端 -> SS：读明文，加密，写入。

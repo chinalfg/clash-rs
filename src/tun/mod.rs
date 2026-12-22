@@ -1,12 +1,13 @@
-//! TUN 设备接入：接管 Android VpnService 的 fd，解析原始 IP 包并转发 UDP/DNS。
-//!
-//! 说明：TCP over TUN 需要完整的用户态 TCP/IP 栈（如 smoltcp 或 tun2socks），
-//! 本模块先把 UDP/DNS 打通，TCP 包记录并跳过，避免误处理导致连接异常。
+//! TUN 设备接入：接管 Android VpnService 的 fd，用户态 TCP/IP 栈 + UDP/DNS 转发。
+
+pub mod tcp;
 
 use std::fs::File;
+use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::os::fd::{FromRawFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::sync::Arc;
+use std::time::Duration;
 
 use tokio::io::unix::AsyncFd;
 use tokio::sync::watch;
@@ -164,12 +165,20 @@ pub fn attach(
             }
         };
         let writer = Arc::new(async_fd);
+        let mut stack = tcp::TcpStack::new(dup_fd);
+        let mut tick = tokio::time::interval(Duration::from_millis(5));
         let mut buf = vec![0u8; 65535];
         loop {
             tokio::select! {
                 _ = shutdown.changed() => {
                     tracing::info!("TUN shutdown");
                     break;
+                }
+                // 定时驱动 smoltcp：处理重传、ACK 延迟和各连接数据收发。
+                _ = tick.tick() => {
+                    let packets = stack.poll(&core);
+                    let left = flush_packets(&writer, packets);
+                    stack.requeue_tx(left);
                 }
                 readable = writer.readable() => {
                     let mut guard = match readable {
@@ -186,12 +195,53 @@ pub fn attach(
                     if n == 0 {
                         break;
                     }
-                    handle_packet(&buf[..n], &writer, &core).await;
+                    let raw = &buf[..n];
+                    if stack.feed_packet(raw) {
+                        // TCP 包：立即 poll 一次，尽快发出 SYN-ACK / ACK。
+                        let packets = stack.poll(&core);
+                        let left = flush_packets(&writer, packets);
+                        stack.requeue_tx(left);
+                    } else if let Some(ip) = parse_ip_packet(raw) {
+                        if ip.proto == 17 {
+                            handle_packet(raw, &writer, &core).await;
+                        }
+                    }
                 }
             }
         }
     });
     Ok(handle)
+}
+
+/// 非阻塞写回 TUN，返回因 EAGAIN 未能写出的包（交由 TcpStack 下轮重试）。
+fn flush_packets(writer: &Arc<AsyncFd<File>>, packets: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+    let fd = writer.get_ref().as_raw_fd();
+    let mut left = Vec::new();
+    for pkt in packets {
+        let mut sent = 0;
+        while sent < pkt.len() {
+            let n = unsafe {
+                libc::write(
+                    fd,
+                    pkt[sent..].as_ptr() as *const libc::c_void,
+                    pkt.len() - sent,
+                )
+            };
+            if n > 0 {
+                sent += n as usize;
+                continue;
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            if err.kind() == io::ErrorKind::WouldBlock {
+                left.push(pkt[sent..].to_vec());
+            }
+            break;
+        }
+    }
+    left
 }
 
 async fn handle_packet(

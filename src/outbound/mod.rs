@@ -138,7 +138,10 @@ pub enum OutboundConn {
 
 impl OutboundConn {
     /// 在客户端与出站连接之间做双向转发。
-    pub async fn relay(self, mut client: TcpStream) -> anyhow::Result<()> {
+    pub async fn relay<C>(self, mut client: C) -> anyhow::Result<()>
+    where
+        C: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
         match self {
             OutboundConn::Plain(mut stream) => {
                 let (a, b) = tokio::io::copy_bidirectional(&mut client, &mut stream).await?;

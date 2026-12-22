@@ -12,7 +12,6 @@ use md5::Md5;
 use rand::RngCore;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
 
 use super::crypto::nonce_increment;
 use super::{connect_server, ProxyStream, Target};
@@ -163,7 +162,10 @@ impl VmessConn {
     }
 
     /// 加密双向转发。
-    pub async fn relay(self, client: TcpStream) -> anyhow::Result<()> {
+    pub async fn relay<C>(self, client: C) -> anyhow::Result<()>
+    where
+        C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
         let Self {
             stream,
             req_key,
@@ -172,7 +174,7 @@ impl VmessConn {
             mut resp_nonce,
             security,
         } = self;
-        let (mut client_r, mut client_w) = client.into_split();
+        let (mut client_r, mut client_w) = tokio::io::split(client);
         let (mut ss_r, mut ss_w) = tokio::io::split(stream);
 
         let up = async move {

@@ -1,0 +1,493 @@
+//! TUN 上的用户态 TCP/IP 栈（基于 smoltcp）。
+//!
+//! 数据流：
+//!
+//! ```text
+//! Android VpnService fd
+//!     │ IPv4 TCP 包
+//!     ▼
+//! TunDevice (rx) ──► smoltcp Interface ──► TcpSocket ──► bridge 任务
+//!                                                         │
+//!                                          Core::connect_target (路由/代理)
+//!                                                         │
+//!     ◄── TunDevice (tx) ◄── smoltcp Interface ◄── TcpSocket ◄── DuplexStream
+//! ```
+//!
+//! 每个 TCP 连接占一个 smoltcp TcpSocket + 一个 tokio bridge 任务；SocketSet 由
+//! 单个 TUN 循环独占，避免跨任务借用与加锁。
+
+use std::collections::VecDeque;
+use std::io;
+use std::net::{IpAddr, Ipv4Addr};
+use std::os::fd::RawFd;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
+use smoltcp::phy::{Checksum, Device, DeviceCapabilities, Medium, RxToken, TxToken};
+use smoltcp::socket::tcp::{self, Socket as TcpSocket, State};
+use smoltcp::time::Instant as SmolInstant;
+use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, IpListenEndpoint, Ipv4Address};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::mpsc;
+
+use crate::core::Core;
+use crate::outbound::Target;
+
+const MAX_SOCKETS: usize = 96;
+const SOCKET_BUFFER: usize = 24 * 1024;
+const MTU: usize = 1500;
+const CHANNEL_CAP: usize = 64;
+const TCP_KEEP_IDLE: Duration = Duration::from_secs(120);
+
+/// smoltcp 发出的待写入 TUN 的原始 IP 包。
+struct TunRxToken {
+    buffer: Vec<u8>,
+}
+
+struct TunTxToken<'a> {
+    tx: &'a mut VecDeque<Vec<u8>>,
+}
+
+impl RxToken for TunRxToken {
+    fn consume<R, F>(self, f: F) -> R
+    where
+        F: FnOnce(&[u8]) -> R,
+    {
+        f(&self.buffer)
+    }
+}
+
+impl TxToken for TunTxToken<'_> {
+    fn consume<R, F>(self, len: usize, f: F) -> R
+    where
+        F: FnOnce(&mut [u8]) -> R,
+    {
+        let mut buffer = vec![0u8; len];
+        let result = f(&mut buffer);
+        self.tx.push_back(buffer);
+        result
+    }
+}
+
+/// 与 tokio 非阻塞 TUN fd 对接的 smoltcp PHY 设备。
+struct TunDevice {
+    #[allow(dead_code)]
+    fd: RawFd,
+    rx: VecDeque<Vec<u8>>,
+    tx: VecDeque<Vec<u8>>,
+}
+
+impl Device for TunDevice {
+    type RxToken<'a> = TunRxToken;
+    type TxToken<'a> = TunTxToken<'a>;
+
+    fn receive(&mut self, _timestamp: SmolInstant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
+        let buffer = self.rx.pop_front()?;
+        Some((TunRxToken { buffer }, TunTxToken { tx: &mut self.tx }))
+    }
+
+    fn transmit(&mut self, _timestamp: SmolInstant) -> Option<Self::TxToken<'_>> {
+        Some(TunTxToken { tx: &mut self.tx })
+    }
+
+    fn capabilities(&self) -> DeviceCapabilities {
+        let mut caps = DeviceCapabilities::default();
+        caps.medium = Medium::Ip;
+        caps.max_transmission_unit = MTU;
+        caps.max_burst_size = Some(64);
+        // TUN 不做硬件校验卸载，必须让 smoltcp 自己计算 TCP/IP 校验和。
+        caps.checksum.ipv4 = Checksum::Both;
+        caps.checksum.tcp = Checksum::Both;
+        caps.checksum.udp = Checksum::Both;
+        caps.checksum.icmpv4 = Checksum::Both;
+        caps
+    }
+}
+
+/// TUN 循环 → bridge 任务。
+enum ToBridge {
+    Data(Vec<u8>),
+    Eof,
+}
+
+/// bridge 任务 → TUN 循环。
+enum FromBridge {
+    Data(Vec<u8>),
+    Close,
+}
+
+struct Slot {
+    /// 当前连接的四元组，用于识别 SYN 重传（避免重复分配 socket）。
+    tuple: Option<(IpAddr, u16, IpAddr, u16)>,
+    to_bridge: Option<mpsc::Sender<ToBridge>>,
+    from_bridge: Option<mpsc::Receiver<FromBridge>>,
+    /// 尚未写入 smoltcp TX 缓冲的数据（窗口满时暂存，避免丢包）。
+    pending_out: VecDeque<u8>,
+    /// 已向 bridge 发送过 EOF。
+    eof_sent: bool,
+    /// 已向 smoltcp 发出 FIN。
+    fin_sent: bool,
+    /// 分配时间（毫秒），用于清理僵死的 Listen socket。
+    created_ms: i64,
+}
+
+impl Slot {
+    fn free() -> Self {
+        Self {
+            tuple: None,
+            to_bridge: None,
+            from_bridge: None,
+            pending_out: VecDeque::new(),
+            eof_sent: false,
+            fin_sent: false,
+            created_ms: 0,
+        }
+    }
+
+    fn reset(&mut self, handle: SocketHandle, sockets: &mut SocketSet<'static>) {
+        let sock = sockets.get_mut::<TcpSocket>(handle);
+        sock.abort();
+        // 重新分配时调用 listen，要求 socket 处于 Closed 状态。
+        *self = Self::free();
+    }
+}
+
+/// 用户态 TCP/IP 栈。
+pub struct TcpStack {
+    device: TunDevice,
+    iface: Interface,
+    sockets: SocketSet<'static>,
+    handles: Vec<SocketHandle>,
+    slots: Vec<Slot>,
+    /// 写回 TUN 时 EAGAIN 暂存的数据包。
+    pending_tx: VecDeque<Vec<u8>>,
+}
+
+impl TcpStack {
+    pub fn new(fd: RawFd) -> Self {
+        let mut device = TunDevice {
+            fd,
+            rx: VecDeque::new(),
+            tx: VecDeque::new(),
+        };
+        let mut config = Config::new(HardwareAddress::Ip);
+        config.random_seed = rand::random::<u64>();
+        let mut iface = Interface::new(config, &mut device, SmolInstant::from_millis(now_ms()));
+        // 关键：Android TUN 上目的 IP 是任意公网地址（或 fake-ip），
+        // 不能限定为某个本地接口 IP。
+        iface.set_any_ip(true);
+        iface.update_ip_addrs(|addrs| {
+            let _ = addrs.push(IpCidr::new(
+                IpAddress::Ipv4(Ipv4Address::new(10, 0, 0, 1)),
+                32,
+            ));
+        });
+
+        let mut sockets = SocketSet::new(Vec::with_capacity(MAX_SOCKETS));
+        let mut handles = Vec::with_capacity(MAX_SOCKETS);
+        let mut slots = Vec::with_capacity(MAX_SOCKETS);
+        for _ in 0..MAX_SOCKETS {
+            handles.push(sockets.add(TcpSocket::new(
+                tcp::SocketBuffer::new(vec![0u8; SOCKET_BUFFER]),
+                tcp::SocketBuffer::new(vec![0u8; SOCKET_BUFFER]),
+            )));
+            slots.push(Slot::free());
+        }
+
+        Self {
+            device,
+            iface,
+            sockets,
+            handles,
+            slots,
+            pending_tx: VecDeque::new(),
+        }
+    }
+
+    /// 分析一个 IPv4 包，若是 TCP 则分配 socket 并入队；返回是否为 TCP 包。
+    pub fn feed_packet(&mut self, raw: &[u8]) -> bool {
+        let Some((src, sport, dst, dport, syn)) = parse_tcp_packet(raw) else {
+            return false;
+        };
+        if syn {
+            // SYN 重传：已有相同四元组的连接，不再分配新 socket。
+            let exists = self.slots.iter().any(|s| {
+                s.tuple == Some((IpAddr::V4(src), sport, IpAddr::V4(dst), dport))
+            });
+            if !exists {
+                self.allocate(src, sport, dst, dport);
+            }
+        }
+        self.device.rx.push_back(raw.to_vec());
+        true
+    }
+
+    fn allocate(&mut self, src: Ipv4Addr, sport: u16, dst: Ipv4Addr, dport: u16) {
+        let Some(idx) = self.slots.iter().position(|s| s.tuple.is_none()) else {
+            tracing::warn!("TUN TCP socket pool exhausted");
+            return;
+        };
+        let handle = self.handles[idx];
+        let sock = self.sockets.get_mut::<TcpSocket>(handle);
+        sock.abort();
+        sock.set_timeout(Some(TCP_KEEP_IDLE.into()));
+        if sock
+            .listen(IpListenEndpoint {
+                addr: None,
+                port: dport,
+            })
+            .is_err()
+        {
+            tracing::warn!("TUN TCP listen on port {dport} failed");
+            return;
+        }
+        let slot = &mut self.slots[idx];
+        slot.tuple = Some((IpAddr::V4(src), sport, IpAddr::V4(dst), dport));
+        slot.created_ms = now_ms();
+    }
+
+    /// 驱动 smoltcp 协议栈、收发各连接数据，返回需要写回 TUN 的包。
+    pub fn poll(&mut self, core: &Arc<Core>) -> Vec<Vec<u8>> {
+        let now = now_ms();
+        self.iface
+            .poll(SmolInstant::from_millis(now), &mut self.device, &mut self.sockets);
+
+        for idx in 0..MAX_SOCKETS {
+            let handle = self.handles[idx];
+            let state = {
+                let sock = self.sockets.get::<TcpSocket>(handle);
+                (sock.state(), sock.may_send(), sock.can_recv())
+            };
+            let (state, may_send, can_recv) = state;
+            if state == State::Closed {
+                if self.slots[idx].tuple.is_some() {
+                    self.slots[idx].reset(handle, &mut self.sockets);
+                }
+                continue;
+            }
+            // 僵死的 Listen socket（只收到 SYN 未握手）超过 10 秒回收。
+            if state == State::Listen && now - self.slots[idx].created_ms > 10_000 {
+                self.slots[idx].reset(handle, &mut self.sockets);
+                continue;
+            }
+            if self.slots[idx].tuple.is_none() {
+                continue;
+            }
+
+            // 1) smoltcp 收到的数据 → bridge 任务
+            if can_recv {
+                let mut buf = [0u8; 8192];
+                let sock = self.sockets.get_mut::<TcpSocket>(handle);
+                while sock.can_recv() {
+                    match sock.recv_slice(&mut buf) {
+                        Ok(n) if n > 0 => {
+                            if let Some(tx) = &self.slots[idx].to_bridge {
+                                let _ = tx.try_send(ToBridge::Data(buf[..n].to_vec()));
+                            }
+                        }
+                        _ => break,
+                    }
+                }
+            }
+
+            // 2) 对端已关闭（FIN）→ 通知 bridge 并回送 FIN
+            if matches!(state, State::CloseWait | State::FinWait2 | State::TimeWait)
+                && !self.slots[idx].eof_sent
+            {
+                self.slots[idx].eof_sent = true;
+                if let Some(tx) = &self.slots[idx].to_bridge {
+                    let _ = tx.try_send(ToBridge::Eof);
+                }
+            }
+            if matches!(state, State::CloseWait | State::Closing) && !self.slots[idx].fin_sent {
+                self.slots[idx].fin_sent = true;
+                let sock = self.sockets.get_mut::<TcpSocket>(handle);
+                let _ = sock.close();
+            }
+
+            // 3) bridge 任务数据 → smoltcp TX 缓冲
+            if may_send {
+                let slot = &mut self.slots[idx];
+                if let Some(rx) = &mut slot.from_bridge {
+                    while let Ok(cmd) = rx.try_recv() {
+                        match cmd {
+                            FromBridge::Data(d) => slot.pending_out.extend(d),
+                            FromBridge::Close => {
+                                if !slot.fin_sent {
+                                    slot.fin_sent = true;
+                                    let sock = self.sockets.get_mut::<TcpSocket>(handle);
+                                    let _ = sock.close();
+                                }
+                            }
+                        }
+                    }
+                }
+                let slot = &mut self.slots[idx];
+                let sock = self.sockets.get_mut::<TcpSocket>(handle);
+                while sock.may_send() && !slot.pending_out.is_empty() {
+                    let n = slot.pending_out.len().min(4096);
+                    // 临时取出前 n 字节写入 socket，成功后再移除。
+                    let chunk: Vec<u8> = slot.pending_out.iter().take(n).copied().collect();
+                    match sock.send_slice(&chunk) {
+                        Ok(written) if written > 0 => {
+                            for _ in 0..written {
+                                slot.pending_out.pop_front();
+                            }
+                        }
+                        _ => break,
+                    }
+                }
+            }
+
+            // 4) 首次进入 Established 时启动 bridge 任务
+            if state == State::Established && self.slots[idx].to_bridge.is_none() {
+                if let Some((src_ip, _, dst_ip, dst_port)) = self.slots[idx].tuple {
+                    let host = core
+                        .dns_state
+                        .as_ref()
+                        .and_then(|s| s.resolve_fake(dst_ip))
+                        .unwrap_or_else(|| dst_ip.to_string());
+                    let target = Target { host, port: dst_port };
+                    let (tb, rb) = mpsc::channel(CHANNEL_CAP);
+                    let (bt, br) = mpsc::channel(CHANNEL_CAP);
+                    self.slots[idx].to_bridge = Some(tb);
+                    self.slots[idx].from_bridge = Some(br);
+                    tokio::spawn(bridge(core.clone(), target, src_ip, rb, bt));
+                }
+            }
+        }
+
+        self.pending_tx.extend(self.device.tx.drain(..));
+        // 返回当前所有待写包，由调用方异步写入 TUN。
+        let result: Vec<Vec<u8>> = self.pending_tx.drain(..).collect();
+        result
+    }
+
+    /// 写入失败（EAGAIN）时把数据包放回队列，下次 poll 重试。
+    pub fn requeue_tx(&mut self, packets: Vec<Vec<u8>>) {
+        for p in packets {
+            self.pending_tx.push_front(p);
+        }
+    }
+}
+
+/// 解析 IPv4 TCP 包，返回 `(src, sport, dst, dport, is_syn)`。
+fn parse_tcp_packet(raw: &[u8]) -> Option<(Ipv4Addr, u16, Ipv4Addr, u16, bool)> {
+    if raw.len() < 40 || (raw[0] >> 4) != 4 || raw[9] != 6 {
+        return None;
+    }
+    let ihl = (raw[0] & 0x0F) as usize * 4;
+    if ihl < 20 || raw.len() < ihl + 20 {
+        return None;
+    }
+    let total = u16::from_be_bytes([raw[2], raw[3]]) as usize;
+    if total > 0 && raw.len() < total {
+        return None;
+    }
+    let src = Ipv4Addr::new(raw[12], raw[13], raw[14], raw[15]);
+    let dst = Ipv4Addr::new(raw[16], raw[17], raw[18], raw[19]);
+    let tcp = &raw[ihl..];
+    let sport = u16::from_be_bytes([tcp[0], tcp[1]]);
+    let dport = u16::from_be_bytes([tcp[2], tcp[3]]);
+    let flags = tcp[13];
+    let syn = (flags & 0x02) != 0 && (flags & 0x10) == 0;
+    Some((src, sport, dst, dport, syn))
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
+}
+
+/// 将 smoltcp 的 TCP 字节流桥接到 clash-rs 的出站连接。
+async fn bridge(
+    core: Arc<Core>,
+    target: Target,
+    src_ip: IpAddr,
+    mut from_stack: mpsc::Receiver<ToBridge>,
+    to_stack: mpsc::Sender<FromBridge>,
+) {
+    let conn = match core.connect_target(&target, Some(src_ip)).await {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::debug!("TUN TCP connect {}:{} failed: {e:#}", target.host, target.port);
+            let _ = to_stack.send(FromBridge::Close).await;
+            return;
+        }
+    };
+    let (client_io, mut bridge_io) = tokio::io::duplex(64 * 1024);
+    let to_stack_relay = to_stack.clone();
+    let relay = tokio::spawn(async move {
+        let _ = conn.relay(client_io).await;
+        let _ = to_stack_relay.send(FromBridge::Close).await;
+    });
+
+    let mut buf = vec![0u8; 8192];
+    loop {
+        tokio::select! {
+            r = bridge_io.read(&mut buf) => {
+                match r {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if to_stack.send(FromBridge::Data(buf[..n].to_vec())).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+            cmd = from_stack.recv() => {
+                match cmd {
+                    Some(ToBridge::Data(d)) => {
+                        if bridge_io.write_all(&d).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(ToBridge::Eof) => {
+                        let _ = bridge_io.shutdown().await;
+                    }
+                    None => break,
+                }
+            }
+        }
+    }
+    relay.abort();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_syn_packet() {
+        let mut pkt = vec![0u8; 40];
+        pkt[0] = 0x45;
+        pkt[2..4].copy_from_slice(&40u16.to_be_bytes());
+        pkt[8] = 64;
+        pkt[9] = 6;
+        pkt[12..16].copy_from_slice(&[10, 0, 0, 2]);
+        pkt[16..20].copy_from_slice(&[93, 184, 216, 34]);
+        pkt[20..22].copy_from_slice(&54321u16.to_be_bytes());
+        pkt[22..24].copy_from_slice(&443u16.to_be_bytes());
+        pkt[32..34].copy_from_slice(&[0x50, 0x02]); // data offset 5, SYN
+        let (src, sport, dst, dport, syn) = parse_tcp_packet(&pkt).unwrap();
+        assert_eq!(src, Ipv4Addr::new(10, 0, 0, 2));
+        assert_eq!(dst, Ipv4Addr::new(93, 184, 216, 34));
+        assert_eq!((sport, dport), (54321, 443));
+        assert!(syn);
+    }
+
+    #[test]
+    fn parse_ack_not_syn() {
+        let mut pkt = vec![0u8; 40];
+        pkt[0] = 0x45;
+        pkt[9] = 6;
+        pkt[13] = 0x50;
+        pkt[33] = 0x10; // ACK
+        assert!(!parse_tcp_packet(&pkt).unwrap().4);
+    }
+}

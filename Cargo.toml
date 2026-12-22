@@ -1,6 +1,6 @@
 [package]
 name = "clash-rs"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "A Clash-compatible proxy core written in Rust (educational MVP)"
 license = "GPL-3.0"
@@ -35,8 +35,8 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 tokio-rustls = "0.26"
 webpki-roots = "0.26"
 
-# Android JNI 绑定
-jni = "0.21"
+# 用户态 TCP/IP 栈（TUN 上的 TCP 流量）
+smoltcp = { version = "0.14", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "socket-tcp"] }
 
 # utilities
 libc = "0.2"
@@ -44,6 +44,10 @@ regex = "1"
 rand = "0.8"
 base64 = "0.22"
 bytes = "1"
+
+# Android JNI 绑定（仅 Android 目标需要）
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"
 
 [profile.release]
 opt-level = 3
