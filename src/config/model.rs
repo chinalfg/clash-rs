@@ -175,9 +175,6 @@ where
     Ok(items
         .into_iter()
         .map(|v| {
-            if let Ok(p) = serde_yaml::from_value::<Proxy>(v.clone()) {
-                return p;
-            }
             let name = v
                 .get("name")
                 .and_then(|n| n.as_str())
@@ -188,6 +185,24 @@ where
                 .and_then(|t| t.as_str())
                 .unwrap_or("unknown")
                 .to_string();
+            // Reality / XTLS Vision 需要定制 TLS 握手与记录层分流，
+            // 明确降级并提示切回内置 mihomo，避免报含糊的 TLS 握手错误。
+            let needs_mihomo = kind.eq_ignore_ascii_case("vless")
+                && (v.get("reality-opts").is_some()
+                    || v
+                        .get("flow")
+                        .and_then(|f| f.as_str())
+                        .is_some_and(|f| f.to_ascii_lowercase().contains("vision")));
+            if needs_mihomo {
+                tracing::warn!("unsupported proxy node: {name} (vless-reality/vision, use builtin mihomo)");
+                return Proxy::Unsupported {
+                    name,
+                    kind: "vless-reality/vision (需内置 mihomo)".to_string(),
+                };
+            }
+            if let Ok(p) = serde_yaml::from_value::<Proxy>(v.clone()) {
+                return p;
+            }
             tracing::warn!("unsupported proxy node: {name} ({kind})");
             Proxy::Unsupported { name, kind }
         })
@@ -489,6 +504,40 @@ pub async fn resolve_host(host: &str) -> anyhow::Result<IpAddr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vless_reality_vision_marked_unsupported() {
+        let text = r#"
+proxies:
+  - name: US-RN西雅图-联通
+    type: vless
+    server: 192.3.250.5
+    port: 34619
+    uuid: 2d30816d-c036-4786-a4f4-165a03c47b6b
+    flow: xtls-rprx-vision
+    tls: true
+    reality-opts:
+      public-key: O6VbeRov7gsEKNtkvj6RXKNXx08lGlVMXzjGsKJrXgE
+      short-id: 7d3419a36740
+    servername: www.nvidia.com
+  - name: plain-vless
+    type: vless
+    server: 1.2.3.4
+    port: 443
+    uuid: 2d30816d-c036-4786-a4f4-165a03c47b6b
+    tls: true
+"#;
+        let cfg = Config::from_str(text).unwrap();
+        assert_eq!(cfg.proxies.len(), 2);
+        match &cfg.proxies[0] {
+            Proxy::Unsupported { name, kind } => {
+                assert_eq!(name, "US-RN西雅图-联通");
+                assert!(kind.contains("需内置 mihomo"));
+            }
+            other => panic!("expected Unsupported, got {other:?}"),
+        }
+        assert!(matches!(cfg.proxies[1], Proxy::Vless { .. }));
+    }
 
     #[test]
     fn parse_rules() {
