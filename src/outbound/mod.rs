@@ -5,6 +5,7 @@ pub mod direct;
 pub mod http;
 pub mod shadowsocks;
 pub mod socks5;
+pub mod ss2022;
 pub mod tls;
 pub mod trojan;
 pub mod vless;
@@ -27,10 +28,11 @@ pub struct Target {
     pub port: u16,
 }
 
-/// 统一的出站字节流（明文 TCP 或 TLS 隧道）。
+/// 统一的出站字节流（明文 TCP、TLS 隧道或 BoringSSL 高级协议栈）。
 pub enum ProxyStream {
     Tcp(TcpStream),
     Tls(tokio_rustls::client::TlsStream<TcpStream>),
+    Meta(meta_protocol::BoxStream),
 }
 
 impl AsyncRead for ProxyStream {
@@ -42,6 +44,7 @@ impl AsyncRead for ProxyStream {
         match self.get_mut() {
             Self::Tcp(s) => Pin::new(s).poll_read(cx, buf),
             Self::Tls(s) => Pin::new(s).poll_read(cx, buf),
+            Self::Meta(s) => Pin::new(s).poll_read(cx, buf),
         }
     }
 }
@@ -55,6 +58,7 @@ impl AsyncWrite for ProxyStream {
         match self.get_mut() {
             Self::Tcp(s) => Pin::new(s).poll_write(cx, buf),
             Self::Tls(s) => Pin::new(s).poll_write(cx, buf),
+            Self::Meta(s) => Pin::new(s).poll_write(cx, buf),
         }
     }
 
@@ -62,6 +66,7 @@ impl AsyncWrite for ProxyStream {
         match self.get_mut() {
             Self::Tcp(s) => Pin::new(s).poll_flush(cx),
             Self::Tls(s) => Pin::new(s).poll_flush(cx),
+            Self::Meta(s) => Pin::new(s).poll_flush(cx),
         }
     }
 
@@ -69,6 +74,7 @@ impl AsyncWrite for ProxyStream {
         match self.get_mut() {
             Self::Tcp(s) => Pin::new(s).poll_shutdown(cx),
             Self::Tls(s) => Pin::new(s).poll_shutdown(cx),
+            Self::Meta(s) => Pin::new(s).poll_shutdown(cx),
         }
     }
 }
@@ -129,10 +135,70 @@ pub async fn connect_server(
     }
 }
 
+/// 通过 BoringSSL 协议栈建立 VLESS 连接，支持 Reality / XTLS Vision / 浏览器 TLS 指纹。
+async fn connect_vless_meta(proxy: &Proxy, target: &Target) -> anyhow::Result<meta_protocol::BoxStream> {
+    let Proxy::Vless {
+        name,
+        server,
+        port,
+        uuid,
+        tls,
+        skip_cert_verify,
+        udp,
+        flow,
+        servername,
+        sni,
+        alpn,
+        client_fingerprint,
+        reality_opts,
+    } = proxy
+    else {
+        anyhow::bail!("expected VLESS proxy");
+    };
+    let mut doc = serde_yaml::Mapping::new();
+    doc.insert("name".into(), name.clone().into());
+    doc.insert("type".into(), "vless".into());
+    doc.insert("server".into(), server.clone().into());
+    doc.insert("port".into(), (*port as u64).into());
+    doc.insert("uuid".into(), uuid.clone().into());
+    doc.insert("tls".into(), (*tls).into());
+    doc.insert("skip-cert-verify".into(), (*skip_cert_verify).into());
+    doc.insert("udp".into(), (*udp).into());
+    if let Some(f) = flow {
+        doc.insert("flow".into(), f.clone().into());
+    }
+    if let Some(s) = servername {
+        doc.insert("servername".into(), s.clone().into());
+    }
+    if let Some(s) = sni {
+        doc.insert("sni".into(), s.clone().into());
+    }
+    if !alpn.is_empty() {
+        doc.insert(
+            "alpn".into(),
+            serde_yaml::Value::Sequence(alpn.iter().cloned().map(Into::into).collect()),
+        );
+    }
+    if let Some(fp) = client_fingerprint {
+        doc.insert("client-fingerprint".into(), fp.clone().into());
+    }
+    if let Some(ro) = reality_opts {
+        let mut r = serde_yaml::Mapping::new();
+        r.insert("public-key".into(), ro.public_key.clone().into());
+        r.insert("short-id".into(), ro.short_id.clone().into());
+        doc.insert("reality-opts".into(), serde_yaml::Value::Mapping(r));
+    }
+    let mp: meta_config::Proxy = serde_yaml::from_value(serde_yaml::Value::Mapping(doc))?;
+    let mt = meta_protocol::Target::new(target.host.clone(), target.port)?;
+    let tcp = TcpStream::connect((server.as_str(), *port)).await?;
+    meta_protocol::vless::connect(tcp, &mp, &mt, 1).await
+}
+
 /// 出站连接：直连/SOCKS5/HTTP/VLESS/Trojan 握手后为明文流，Shadowsocks/VMess 为加密隧道。
 pub enum OutboundConn {
     Plain(ProxyStream),
     Shadowsocks(shadowsocks::SsConn),
+    Shadowsocks2022(ss2022::Ss2022Conn),
     Vmess(vmess::VmessConn),
 }
 
@@ -152,6 +218,7 @@ impl OutboundConn {
                 Ok(())
             }
             OutboundConn::Shadowsocks(ss) => ss.relay(client).await,
+            OutboundConn::Shadowsocks2022(ss) => ss.relay(client).await,
             OutboundConn::Vmess(vm) => vm.relay(client).await,
         };
         crate::core::TRAFFIC.conn_close();
@@ -172,6 +239,18 @@ pub async fn connect_outbound(proxy: &Proxy, target: &Target) -> anyhow::Result<
             password,
             ..
         } => {
+            if let Some(method) = ss2022::Ss2022Method::from_name(cipher) {
+                let master_key = ss2022::decode_master_key(password, method.salt_len)?;
+                let node = ss2022::Ss2022Node {
+                    server: server.clone(),
+                    port: *port,
+                    method,
+                    master_key,
+                };
+                return Ok(OutboundConn::Shadowsocks2022(
+                    ss2022::Ss2022Conn::connect(&node, target).await?,
+                ));
+            }
             let cipher = crypto::CipherKind::from_name(cipher)
                 .ok_or_else(|| anyhow::anyhow!("unsupported ss cipher: {cipher}"))?;
             let node = shadowsocks::SsNode {
@@ -243,8 +322,23 @@ pub async fn connect_outbound(proxy: &Proxy, target: &Target) -> anyhow::Result<
             uuid,
             tls,
             skip_cert_verify,
+            flow,
+            servername,
+            alpn,
+            client_fingerprint,
+            reality_opts,
             ..
         } => {
+            let advanced = reality_opts.is_some()
+                || flow.is_some()
+                || client_fingerprint.is_some()
+                || !alpn.is_empty()
+                || servername.is_some();
+            if advanced {
+                return Ok(OutboundConn::Plain(ProxyStream::Meta(
+                    connect_vless_meta(proxy, target).await?,
+                )));
+            }
             let node = vless::VlessNode {
                 server: server.clone(),
                 port: *port,

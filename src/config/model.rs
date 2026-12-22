@@ -1,5 +1,6 @@
 //! Clash 配置数据模型。
 
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
 
@@ -72,8 +73,79 @@ impl Config {
 
     /// 从 YAML 字符串解析配置（供 Android 等内嵌宿主调用）。
     pub fn from_str(text: &str) -> anyhow::Result<Self> {
-        let cfg: Config = serde_yaml::from_str(text)?;
+        let mut value: serde_yaml::Value = serde_yaml::from_str(text)?;
+        expand_include_all(&mut value);
+        let cfg: Config = serde_yaml::from_value(value)?;
         Ok(cfg)
+    }
+}
+
+/// 展开 mihomo 代理组的 `include-all` / `exclude-type` 写法。
+fn expand_include_all(value: &mut serde_yaml::Value) {
+    let Some(doc) = value.as_mapping_mut() else {
+        return;
+    };
+    let Some(proxies) = doc
+        .get("proxies")
+        .and_then(|p| p.as_sequence())
+        .cloned()
+    else {
+        return;
+    };
+    let mut types = HashMap::new();
+    for p in proxies {
+        if let Some(m) = p.as_mapping() {
+            if let (Some(name), Some(kind)) = (
+                m.get("name").and_then(|n| n.as_str()),
+                m.get("type").and_then(|t| t.as_str()),
+            ) {
+                types.insert(name.to_string(), kind.to_string());
+            }
+        }
+    }
+    let Some(groups) = doc
+        .get_mut("proxy-groups")
+        .and_then(|g| g.as_sequence_mut())
+    else {
+        return;
+    };
+    for group in groups {
+        let Some(m) = group.as_mapping_mut() else {
+            continue;
+        };
+        if !m
+            .get("include-all")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        let exclude: Vec<String> = m
+            .get("exclude-type")
+            .and_then(|v| v.as_sequence())
+            .map(|seq| {
+                seq.iter()
+                    .filter_map(|x| x.as_str().map(str::to_ascii_lowercase))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut members = m
+            .get("proxies")
+            .and_then(|v| v.as_sequence())
+            .cloned()
+            .unwrap_or_default();
+        let mut seen: HashSet<String> = members
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_string))
+            .collect();
+        for (name, kind) in &types {
+            if exclude.iter().any(|e| e == kind) || seen.contains(name) {
+                continue;
+            }
+            seen.insert(name.clone());
+            members.push(serde_yaml::Value::String(name.clone()));
+        }
+        m.insert("proxies".into(), serde_yaml::Value::Sequence(members));
     }
 }
 
@@ -134,7 +206,7 @@ pub enum Proxy {
         #[serde(default)]
         udp: bool,
     },
-    /// VLESS（无 flow，可叠加 TLS）。
+    /// VLESS（支持 TLS / Reality / XTLS Vision / 浏览器指纹）。
     #[serde(rename = "vless")]
     Vless {
         name: String,
@@ -147,6 +219,18 @@ pub enum Proxy {
         skip_cert_verify: bool,
         #[serde(default)]
         udp: bool,
+        #[serde(default)]
+        flow: Option<String>,
+        #[serde(default)]
+        servername: Option<String>,
+        #[serde(default)]
+        sni: Option<String>,
+        #[serde(default)]
+        alpn: Vec<String>,
+        #[serde(alias = "client-fingerprint", default)]
+        client_fingerprint: Option<String>,
+        #[serde(alias = "reality-opts", default)]
+        reality_opts: Option<RealityOpts>,
     },
     /// Trojan（必须 TLS）。
     #[serde(rename = "trojan")]
@@ -164,6 +248,15 @@ pub enum Proxy {
     },
     /// 暂不支持的协议类型：保留名称以便界面展示，选中时给出明确错误。
     Unsupported { name: String, kind: String },
+}
+
+/// REALITY 握手参数（X25519 公钥 + short id）。
+#[derive(Debug, Clone, Deserialize)]
+pub struct RealityOpts {
+    #[serde(alias = "public-key")]
+    pub public_key: String,
+    #[serde(alias = "short-id", default)]
+    pub short_id: String,
 }
 
 /// 逐个解析节点，遇到未知协议或字段不完整的节点不中断整份配置。
@@ -185,21 +278,6 @@ where
                 .and_then(|t| t.as_str())
                 .unwrap_or("unknown")
                 .to_string();
-            // Reality / XTLS Vision 需要定制 TLS 握手与记录层分流，
-            // 明确降级并提示切回内置 mihomo，避免报含糊的 TLS 握手错误。
-            let needs_mihomo = kind.eq_ignore_ascii_case("vless")
-                && (v.get("reality-opts").is_some()
-                    || v
-                        .get("flow")
-                        .and_then(|f| f.as_str())
-                        .is_some_and(|f| f.to_ascii_lowercase().contains("vision")));
-            if needs_mihomo {
-                tracing::warn!("unsupported proxy node: {name} (vless-reality/vision, use builtin mihomo)");
-                return Proxy::Unsupported {
-                    name,
-                    kind: "vless-reality/vision (需内置 mihomo)".to_string(),
-                };
-            }
             if let Ok(p) = serde_yaml::from_value::<Proxy>(v.clone()) {
                 return p;
             }
@@ -506,7 +584,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn vless_reality_vision_marked_unsupported() {
+    fn vless_reality_vision_parsed() {
         let text = r#"
 proxies:
   - name: US-RN西雅图-联通
@@ -530,13 +608,44 @@ proxies:
         let cfg = Config::from_str(text).unwrap();
         assert_eq!(cfg.proxies.len(), 2);
         match &cfg.proxies[0] {
-            Proxy::Unsupported { name, kind } => {
+            Proxy::Vless {
+                name,
+                flow,
+                servername,
+                reality_opts,
+                ..
+            } => {
                 assert_eq!(name, "US-RN西雅图-联通");
-                assert!(kind.contains("需内置 mihomo"));
+                assert_eq!(flow.as_deref(), Some("xtls-rprx-vision"));
+                assert_eq!(servername.as_deref(), Some("www.nvidia.com"));
+                let ro = reality_opts.as_ref().expect("reality opts");
+                assert_eq!(ro.public_key, "O6VbeRov7gsEKNtkvj6RXKNXx08lGlVMXzjGsKJrXgE");
+                assert_eq!(ro.short_id, "7d3419a36740");
             }
-            other => panic!("expected Unsupported, got {other:?}"),
+            other => panic!("expected Vless, got {other:?}"),
         }
         assert!(matches!(cfg.proxies[1], Proxy::Vless { .. }));
+    }
+
+    #[test]
+    fn include_all_expands_proxies() {
+        let text = r#"
+proxies:
+  - { name: NodeA, type: ss, server: 1.2.3.4, port: 8388, cipher: aes-256-gcm, password: p }
+  - { name: NodeB, type: vmess, server: 1.2.3.4, port: 443, uuid: 2d30816d-c036-4786-a4f4-165a03c47b6b }
+  - { name: DNS_Hijack, type: dns }
+proxy-groups:
+  - { name: 国外代理, type: select, "include-all": true, "exclude-type": [dns] }
+"#;
+        let cfg = Config::from_str(text).unwrap();
+        match &cfg.proxy_groups[0] {
+            ProxyGroup::Select { proxies, .. } => {
+                assert!(proxies.contains(&"NodeA".to_string()));
+                assert!(proxies.contains(&"NodeB".to_string()));
+                assert!(!proxies.contains(&"DNS_Hijack".to_string()));
+            }
+            other => panic!("expected Select, got {other:?}"),
+        }
     }
 
     #[test]

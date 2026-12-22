@@ -1,9 +1,51 @@
 [package]
 name = "clash-rs"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
-description = "A Clash-compatible proxy core written in Rust (educational MVP)"
-license = "GPL-3.0"
+description = "A Clash-compatible proxy core written in Rust"
+license = "GPL-3.0-only"
+
+[workspace]
+members = ["vendor/meta-config", "vendor/meta-protocol"]
+resolver = "2"
+
+[workspace.package]
+version = "0.5.0"
+edition = "2024"
+rust-version = "1.93"
+license = "GPL-3.0-only"
+
+[workspace.dependencies]
+anyhow = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "signal", "fs"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+serde_path_to_error = "0.1"
+bytes = "1"
+async-trait = "0.1"
+uuid = { version = "1", features = ["v4", "serde"] }
+base64 = "0.22"
+aes = "0.8"
+cfb-mode = "0.8"
+zeroize = { version = "1", features = ["derive"] }
+ipnet = { version = "2", features = ["serde"] }
+rand = "0.8"
+boring = "=5.2.0"
+boring-sys = "=5.2.0"
+tokio-boring = "=5.2.0"
+webpki-root-certs = "1.0.9"
+http = "1"
+blake2 = "0.10"
+tracing = "0.1"
+socket2 = { version = "0.6", features = ["all"] }
+brotli = "8.0.2"
+flate2 = "1.1.9"
+zstd = "0.13.3"
+meta-config = { path = "vendor/meta-config" }
+meta-protocol = { path = "vendor/meta-protocol" }
 
 [lib]
 name = "clash_rs"
@@ -19,7 +61,8 @@ anyhow = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
-# Shadowsocks AEAD ciphers
+# Shadowsocks AEAD / AEAD-2022 ciphers
+shadowsocks-crypto = { version = "0.8.0", default-features = false, features = ["v2"] }
 aes-gcm = "0.10"
 chacha20poly1305 = "0.10"
 aes = "0.8"
@@ -31,10 +74,14 @@ sha1 = "0.10"
 md-5 = "0.10"
 hmac = "0.12"
 
-# TLS（Trojan / VMess-TLS / VLESS-TLS）
+# TLS（Trojan / VMess-TLS / 普通 VLESS-TLS）
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 tokio-rustls = "0.26"
 webpki-roots = "0.26"
+
+# VLESS Reality / XTLS Vision / 浏览器 TLS 指纹（BoringSSL 协议栈）
+meta-config.workspace = true
+meta-protocol.workspace = true
 
 # 用户态 TCP/IP 栈（TUN 上的 TCP 流量）
 smoltcp = { version = "0.14", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "socket-tcp"] }
@@ -49,6 +96,9 @@ bytes = "1"
 # Android JNI 绑定（仅 Android 目标需要）
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.21"
+
+[patch.crates-io]
+boring-sys = { path = "vendor/boring-sys" }
 
 [profile.release]
 opt-level = 3
