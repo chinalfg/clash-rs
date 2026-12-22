@@ -142,16 +142,20 @@ impl OutboundConn {
     where
         C: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        match self {
+        crate::core::TRAFFIC.conn_open();
+        let result = match self {
             OutboundConn::Plain(mut stream) => {
                 let (a, b) = tokio::io::copy_bidirectional(&mut client, &mut stream).await?;
-                let _ = (a, b);
+                crate::core::TRAFFIC.add_up(a);
+                crate::core::TRAFFIC.add_down(b);
                 client.shutdown().await.ok();
                 Ok(())
             }
             OutboundConn::Shadowsocks(ss) => ss.relay(client).await,
             OutboundConn::Vmess(vm) => vm.relay(client).await,
-        }
+        };
+        crate::core::TRAFFIC.conn_close();
+        result
     }
 }
 
@@ -266,6 +270,9 @@ pub async fn connect_outbound(proxy: &Proxy, target: &Target) -> anyhow::Result<
                 skip_cert_verify: *skip_cert_verify,
             };
             Ok(OutboundConn::Plain(trojan::connect(&node, target).await?))
+        }
+        Proxy::Unsupported { name, kind } => {
+            anyhow::bail!("unsupported proxy protocol: {name} ({kind})")
         }
     }
 }

@@ -6,6 +6,7 @@
 //! - Android JNI 侧：`com.github.clashrs.ClashRs` 的 native 方法
 
 pub mod config;
+pub mod controller;
 pub mod core;
 pub mod dns;
 pub mod inbound;
@@ -80,6 +81,58 @@ pub extern "C" fn clashrs_version() -> *const c_char {
 pub fn start_file_blocking(path: &str) -> anyhow::Result<()> {
     let cfg = config::Config::load(path)?;
     run_blocking(cfg)
+}
+
+/// 独立进程模式（App 外部内核契约）：从配置启动 mixed 入站、控制接口与 TUN fd。
+pub fn run_standalone(yaml: &str) -> anyhow::Result<()> {
+    let cfg = config::Config::from_str(yaml)?;
+    let mixed_port = cfg.mixed_port;
+    let bind_host = if cfg.allow_lan { "0.0.0.0" } else { "127.0.0.1" };
+    let controller = cfg.external_controller.clone();
+    let secret = cfg.secret.clone();
+    let tun_fd = cfg.tun.as_ref().and_then(|t| t.enable.then_some(t.file_descriptor)).flatten();
+    let dns_cfg = cfg.dns.clone();
+
+    let rt = tokio::runtime::Runtime::new()?;
+    rt.block_on(async move {
+        let dns_state = if dns_cfg.enable {
+            match dns::start(dns_cfg).await {
+                Ok((state, _handle)) => Some(state),
+                Err(e) => {
+                    tracing::warn!("dns init failed: {e:#}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let core = Arc::new(core::Core::new(cfg, dns_state));
+        let (shutdown, rx) = watch::channel(false);
+
+        let listener = tokio::net::TcpListener::bind((bind_host, mixed_port)).await?;
+        tracing::info!("clash-rs listening on {bind_host}:{mixed_port}");
+        let core_in = core.clone();
+        tokio::spawn(async move {
+            if let Err(e) = inbound::serve_with_shutdown(listener, core_in, rx).await {
+                tracing::warn!("inbound stopped: {e:#}");
+            }
+        });
+
+        if let Some(fd) = tun_fd {
+            let (tun_tx, tun_rx) = watch::channel(false);
+            tun::attach(fd, core.clone(), tun_rx)?;
+            // 保持 tun_tx 存活直到进程退出
+            std::mem::forget(tun_tx);
+        }
+
+        if let Some(addr) = controller {
+            controller::spawn(&addr, secret, core.clone(), shutdown.subscribe())?;
+        }
+        tracing::info!("clash-rs ready (v{})", env!("CARGO_PKG_VERSION"));
+        std::future::pending::<()>().await;
+        #[allow(unreachable_code)]
+        Ok::<(), anyhow::Error>(())
+    })
 }
 
 fn start_inner(yaml: &str) -> anyhow::Result<u16> {

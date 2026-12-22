@@ -107,6 +107,23 @@ int port = ClashRs.startWithTun(yamlConfig, pfd.getFd());   // 同时接管 VPN 
 ClashRs.stop();
 ```
 
+## 作为 Mihomo Proxy 的可选内核（v0.4.0+）
+
+内核已适配 Mihomo Proxy 的外部内核契约，作为**预置内核**打包进 App，与内置 mihomo 并存、随时点选切换：
+
+- CLI：支持 `-d <dir> -f <yaml>` 与 `-v`（版本探测）
+- TUN：从配置 `tun.file-descriptor` 接管 Android VpnService 的 fd 3
+- 控制接口：实现 `external-controller` + `secret` Bearer 鉴权，兼容 `/version`、`/configs`、`/connections`、`/proxies`、`/rules`、`/proxies/<name>`（PUT/POST 切组）、`/proxies/<name>/delay`
+- 容错：订阅中未支持的协议/代理组降级跳过，不影响整份配置加载
+
+编译成 Android arm64 ELF 并打包预置：
+
+```bash
+export ANDROID_NDK_HOME=/opt/android-sdk/ndk/26.1.10909125
+cargo ndk -t arm64-v8a build --release --bin clash-rs
+gzip -9 -c target/aarch64-linux-android/release/clash-rs > preset/clash-rs.gz
+```
+
 ## 已验证
 
 - **VMess KDF**：与 Xray-core `proxy/vmess/aead/kdf.go` 生成的官方向量逐字节一致
@@ -118,7 +135,7 @@ ClashRs.stop();
 ## 已知边界与待办
 
 - `url-test` / `fallback` 暂取首成员，未做真实延迟测速。
-- `select` 组暂无运行时切换接口（待补 RESTful 控制 API）。
+- `select` 组可通过 `PUT /proxies/<name>` 切换，`url-test` / `fallback` 仍取首成员。
 - `GEOIP` 使用内置粗粒度 CN 网段，精确分流需接入 maxminddb。
 - smoltcp 的 TCP 拥塞控制为默认 Reno 简化实现，极端高丢包场景不如内核协议栈。
 - 出站暂不支持 Hysteria2 / WireGuard / Reality / SS UDP 等。

@@ -95,6 +95,7 @@ impl SsConn {
                 }
                 let chunk = encrypt_chunk(cipher, &mut enc, &buf[..n]);
                 ss_w.write_all(&chunk).await?;
+                crate::core::TRAFFIC.add_up(n as u64);
             }
             ss_w.shutdown().await?;
             Ok::<_, anyhow::Error>(())
@@ -109,6 +110,7 @@ impl SsConn {
                     break;
                 }
                 client_w.write_all(&buf[..n]).await?;
+                crate::core::TRAFFIC.add_down(n as u64);
             }
             client_w.shutdown().await?;
             Ok::<_, anyhow::Error>(())

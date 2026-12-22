@@ -17,16 +17,34 @@ pub struct Config {
     pub allow_lan: bool,
     /// 运行模式（rule / global / direct），第一版按 rule 处理。
     pub mode: String,
-    /// 出站代理节点。
+    /// 出站代理节点（未知协议降级为 Unsupported，不阻塞整份配置加载）。
+    #[serde(default, deserialize_with = "deserialize_proxies")]
     pub proxies: Vec<Proxy>,
-    /// 代理组。
-    #[serde(alias = "proxy-groups")]
+    /// 代理组（未知类型跳过，不阻塞整份配置加载）。
+    #[serde(alias = "proxy-groups", default, deserialize_with = "deserialize_proxy_groups")]
     pub proxy_groups: Vec<ProxyGroup>,
     /// 路由规则。
     pub rules: Vec<Rule>,
     /// 内置 DNS 配置。
     #[serde(default)]
     pub dns: crate::dns::DnsConfig,
+    /// 控制接口监听地址（external-controller）。
+    #[serde(alias = "external-controller")]
+    pub external_controller: Option<String>,
+    /// 控制接口 Bearer 密钥。
+    pub secret: Option<String>,
+    /// TUN 配置（由 App 注入 file-descriptor）。
+    #[serde(default)]
+    pub tun: Option<TunConfig>,
+}
+
+/// TUN 配置子集：只关心是否启用及传入的 fd。
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct TunConfig {
+    pub enable: bool,
+    #[serde(alias = "file-descriptor")]
+    pub file_descriptor: Option<i32>,
 }
 
 impl Default for Config {
@@ -39,6 +57,9 @@ impl Default for Config {
             proxy_groups: Vec::new(),
             rules: Vec::new(),
             dns: Default::default(),
+            external_controller: None,
+            secret: None,
+            tun: None,
         }
     }
 }
@@ -141,6 +162,36 @@ pub enum Proxy {
         #[serde(default)]
         udp: bool,
     },
+    /// 暂不支持的协议类型：保留名称以便界面展示，选中时给出明确错误。
+    Unsupported { name: String, kind: String },
+}
+
+/// 逐个解析节点，遇到未知协议或字段不完整的节点不中断整份配置。
+fn deserialize_proxies<'de, D>(deserializer: D) -> Result<Vec<Proxy>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let items = Vec::<serde_yaml::Value>::deserialize(deserializer)?;
+    Ok(items
+        .into_iter()
+        .map(|v| {
+            if let Ok(p) = serde_yaml::from_value::<Proxy>(v.clone()) {
+                return p;
+            }
+            let name = v
+                .get("name")
+                .and_then(|n| n.as_str())
+                .unwrap_or("未命名节点")
+                .to_string();
+            let kind = v
+                .get("type")
+                .and_then(|t| t.as_str())
+                .unwrap_or("unknown")
+                .to_string();
+            tracing::warn!("unsupported proxy node: {name} ({kind})");
+            Proxy::Unsupported { name, kind }
+        })
+        .collect())
 }
 
 fn default_vmess_security() -> String {
@@ -156,7 +207,8 @@ impl Proxy {
             | Proxy::Http { name, .. }
             | Proxy::Vmess { name, .. }
             | Proxy::Vless { name, .. }
-            | Proxy::Trojan { name, .. } => name,
+            | Proxy::Trojan { name, .. }
+            | Proxy::Unsupported { name, .. } => name,
         }
     }
 }
@@ -195,6 +247,25 @@ pub enum ProxyGroup {
         #[serde(default = "default_interval")]
         interval: u64,
     },
+}
+
+fn deserialize_proxy_groups<'de, D>(deserializer: D) -> Result<Vec<ProxyGroup>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let items = Vec::<serde_yaml::Value>::deserialize(deserializer)?;
+    Ok(items
+        .into_iter()
+        .filter_map(|v| match serde_yaml::from_value::<ProxyGroup>(v.clone()) {
+            Ok(g) => Some(g),
+            Err(_) => {
+                let name = v.get("name").and_then(|n| n.as_str()).unwrap_or("?");
+                let kind = v.get("type").and_then(|t| t.as_str()).unwrap_or("?");
+                tracing::warn!("unsupported proxy group: {name} ({kind})");
+                None
+            }
+        })
+        .collect())
 }
 
 fn default_test_url() -> String {

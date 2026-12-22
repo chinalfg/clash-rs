@@ -36,6 +36,11 @@ impl Router {
         }
     }
 
+    /// 返回全部规则（供 external-controller 的 /rules 使用）。
+    pub fn rules(&self) -> &[Rule] {
+        &self.rules
+    }
+
     /// 返回命中的出站/组名（"REJECT" 表示拒绝连接）。
     pub async fn route(&self, ctx: &RouteContext<'_>) -> String {
         let host_lower = ctx.host.to_ascii_lowercase();

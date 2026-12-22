@@ -187,6 +187,7 @@ impl VmessConn {
                     break;
                 }
                 write_chunk(security, &req_key, &mut req_nonce, &mut ss_w, &buf[..n]).await?;
+                crate::core::TRAFFIC.add_up(n as u64);
             }
             ss_w.shutdown().await?;
             Ok::<_, anyhow::Error>(())
@@ -200,6 +201,7 @@ impl VmessConn {
                     break;
                 }
                 client_w.write_all(&buf[..n]).await?;
+                crate::core::TRAFFIC.add_down(n as u64);
             }
             client_w.shutdown().await?;
             Ok::<_, anyhow::Error>(())
