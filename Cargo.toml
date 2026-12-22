@@ -1,0 +1,36 @@
+[package]
+name = "clash-rs"
+version = "0.1.0"
+edition = "2021"
+description = "A Clash-compatible proxy core written in Rust (educational MVP)"
+license = "GPL-3.0"
+
+[dependencies]
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+serde_yaml = "0.9"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# Shadowsocks AEAD ciphers
+aes-gcm = "0.10"
+chacha20poly1305 = "0.10"
+aes = "0.8"
+cipher = "0.4"
+
+# key derivation / hashing
+sha1 = "0.10"
+md-5 = "0.10"
+hmac = "0.12"
+
+# utilities
+rand = "0.8"
+base64 = "0.22"
+bytes = "1"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true

@@ -1,0 +1,48 @@
+# clash-rs 示例配置（Clash 格式的子集）
+# 用法：clash-rs config.example.yaml
+
+mixed-port: 7890
+allow-lan: false
+mode: rule
+
+# 出站代理节点
+proxies:
+  # Shadowsocks 节点（AEAD）
+  - name: "ss-hk"
+    type: ss
+    server: "1.2.3.4"
+    port: 8388
+    cipher: aes-256-gcm
+    password: "your-password-here"
+
+  # SOCKS5 上游代理
+  - name: "socks5-relay"
+    type: socks5
+    server: "127.0.0.1"
+    port: 1080
+    # username: "user"
+    # password: "pass"
+
+  # HTTP 上游代理
+  - name: "http-relay"
+    type: http
+    server: "127.0.0.1"
+    port: 8080
+
+# 代理组
+proxy-groups:
+  - name: "PROXY"
+    type: select
+    proxies:
+      - "ss-hk"
+      - "socks5-relay"
+
+# 路由规则（自上而下匹配，命中即停止）
+rules:
+  - "DOMAIN-SUFFIX,google.com,PROXY"
+  - "DOMAIN-SUFFIX,youtube.com,PROXY"
+  - "DOMAIN-KEYWORD,telegram,PROXY"
+  - "DOMAIN,localhost,DIRECT"
+  - "IP-CIDR,127.0.0.0/8,DIRECT,no-resolve"
+  - "GEOIP,CN,DIRECT"
+  - "MATCH,PROXY"
