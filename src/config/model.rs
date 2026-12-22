@@ -42,7 +42,12 @@ impl Default for Config {
 impl Config {
     pub fn load(path: &str) -> anyhow::Result<Self> {
         let text = std::fs::read_to_string(path)?;
-        let cfg: Config = serde_yaml::from_str(&text)?;
+        Self::from_str(&text)
+    }
+
+    /// 从 YAML 字符串解析配置（供 Android 等内嵌宿主调用）。
+    pub fn from_str(text: &str) -> anyhow::Result<Self> {
+        let cfg: Config = serde_yaml::from_str(text)?;
         Ok(cfg)
     }
 }

@@ -5,8 +5,13 @@ edition = "2021"
 description = "A Clash-compatible proxy core written in Rust (educational MVP)"
 license = "GPL-3.0"
 
+[lib]
+name = "clash_rs"
+crate-type = ["cdylib", "rlib"]
+
 [dependencies]
-tokio = { version = "1", features = ["full"] }
+# 精简特性集：去掉 signal/process 等 Android 上不兼容的模块。
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "macros", "sync"] }
 serde = { version = "1", features = ["derive"] }
 serde_yaml = "0.9"
 anyhow = "1"
@@ -23,6 +28,9 @@ cipher = "0.4"
 sha1 = "0.10"
 md-5 = "0.10"
 hmac = "0.12"
+
+# Android JNI 绑定
+jni = "0.21"
 
 # utilities
 rand = "0.8"
