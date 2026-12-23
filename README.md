@@ -1,104 +1,100 @@
-# dance-rs
+# Dance RS
 
-一个用 **Rust** 编写的、Clash 配置兼容的代理内核，支持 **Linux 命令行**与 **Android AAR（JNI）** 两种形态，可以作为 Android VPN 内核接管整机 TCP/UDP 流量。
+一个轻量的纯 Rust 代理内核，兼容 Clash 配置。可以直接在 Linux 上跑命令行，也能嵌进 Android 应用，通过 VpnService 接管整机流量。
 
-对标 FlClash 新版采用的 Rust 内核思路：把「壳」（UI）与「芯」（代理核心）分离，`dance-rs` 就是那颗「芯」——纯 Rust、异步（tokio）、无 UI 依赖、无 GC，空闲内存约 3.5 MB（同机实测约为 Go 版 mihomo 的 1/12）。
+当前版本 **0.5.15**，在 Mihomo Proxy 中以 **Dance RS+Smart+钉钉直连** 作为唯一预置内核分发。
 
-## 特性
+## 它有什么不一样
 
-| 模块 | 已实现 |
-|------|--------|
-| 入站 | mixed 端口：**SOCKS5**（CONNECT + **UDP ASSOCIATE**）、**HTTP**（CONNECT 隧道 + 普通 GET/POST 代理）、**TUN**（Android VpnService fd，smoltcp 用户态 TCP/IP 栈，完整 TCP + UDP/DNS 转发） |
-| 出站 | **DIRECT** / **Shadowsocks(AEAD)** / **VMess(AEAD)** / **VLESS** / **Trojan** / **SOCKS5** / **HTTP** |
-| TLS | rustls + webpki-roots，`tls` / `sni` / `skip-cert-verify`，支持 VMess/VLESS/Trojan 叠加 TLS |
-| DNS | 内置 UDP DNS 服务器，**fake-ip**（198.18.0.0/16 映射与域名还原）、上游转发、`fake-ip-filter` |
-| 路由 | `DOMAIN` / `DOMAIN-SUFFIX` / `DOMAIN-KEYWORD` / `DOMAIN-REGEX` / `IP-CIDR` / `GEOIP` / `GEOSITE` / `DST-PORT` / `SRC-IP-CIDR` / `MATCH` + `REJECT` |
-| 代理组 | `select` / `url-test` / `fallback`（当前取首成员） |
-| Android | `cargo-ndk` 编出 arm64-v8a / armeabi-v7a / x86_64 的 `libdance_rs.so`，配 `ClashRs.java` + `ClashRsVpnService.java` 打包成 AAR |
+- **轻**：纯 Rust 异步实现，无 GC、无 UI 依赖，空闲内存约 3~4 MB，长期后台运行负担小。
+- **会自己挑节点**：内置轻量 `smart` 策略组，按实测延迟、抖动与成功率给节点打分；优质节点之间保持黏性、同一域名稳定落点，不来回跳线；节点失败自动指数退避，建连失败换点重试（最多 3 次）。
+- **支持钉钉直连**：HTTP 出站支持 `With-At`、`Baidu-Direct`、`del-host` 与自定义 CONNECT 路径。`With-At: im.dingtalk.com` 会直接改写 CONNECT 目标行，且不会把该请求头泄漏出去。
+- **TUN 稳得住**：Android VpnService fd + smoltcp 用户态 TCP/IP 栈，160 个 TCP 槽位，配合 TIME_WAIT 立即回收、关闭宽限期与握手超时，避免槽位耗尽刷屏。
+- **连接看得见**：`/connections` 返回真实活跃连接，包含命中规则、代理链与上下行字节，支持按 ID 断开或一键清空。
+- **订阅更宽容**：配置里不认识的协议或代理组会跳过，不会因为一条不支持的节点让整份订阅加载失败。
 
-## 架构
+## 能力一览
 
-```
-入站 ──► mixed(SOCKS5/HTTP) / TUN(fd: smoltcp TCP + UDP) / DNS(udp)
-                │  解析目标 Target（TUN 经 fake-ip 还原域名）
-                ▼
-            Router 规则路由（含 GEOSITE / DST-PORT / SRC-IP-CIDR / REJECT）
-                │  命中规则 → 出站名 / 组名
-                ▼
-            proxy::resolve_groups
-                ▼
-            outbound::connect_outbound ──► TLS 层（可选）
-                │  明文流 / SS 加密隧道 / VMess AEAD 隧道
-                ▼
-            双向字节转发
-```
+| 模块 | 支持情况 |
+|------|----------|
+| 入站 | mixed 端口（SOCKS5 CONNECT + UDP ASSOCIATE、HTTP CONNECT + 普通 GET/POST 代理）；TUN（Android VpnService fd，smoltcp 用户态 TCP + UDP/DNS）；内置 UDP DNS |
+| 出站 | DIRECT / Shadowsocks(AEAD) / VMess(AEAD) / VLESS / Trojan / SOCKS5 / HTTP / Hysteria2 / TuIC v5 / WireGuard / DNS Hijack |
+| 传输与 TLS | rustls + webpki-roots，`tls` / `sni` / `skip-cert-verify`，VMess / VLESS 支持 TCP、WebSocket 传输，VLESS 配置层兼容 Reality / XTLS Vision 字段 |
+| 代理组 | `select` / `url-test` / `fallback` / `load-balance` / `smart` / `relay` |
+| DNS | fake-ip（198.18.0.0/16 映射与域名还原）、上游转发、fallback、`fake-ip-filter` |
+| 路由 | `DOMAIN` / `DOMAIN-SUFFIX` / `DOMAIN-KEYWORD` / `DOMAIN-REGEX` / `IP-CIDR` / `GEOIP` / `GEOSITE` / `DST-PORT` / `SRC-IP-CIDR` / `MATCH` + `REJECT`，支持 rule-providers |
+| 控制接口 | `/version`、`/configs`、`/connections`、`/proxies`、`/rules`、`/providers/proxies`、`/traffic`、`/logs`、`/memory`；支持切组、延迟测试、断开连接 |
+| Android | `cargo-ndk` 编出 arm64-v8a / armeabi-v7a / x86_64 的 `libdance_rs.so`，通过 JNI `ClashRs` 类接入 |
 
-TUN 链路：
+## 工作流程
 
 ```
-App 原始 IPv4 包 ──► tun fd ──► TunDevice(rx)
-    ├─ TCP: SYN 分配 TcpSocket ──► smoltcp ──► bridge 任务 ──► Core::connect_target
-    └─ UDP/DNS: fake-ip 还原 ──► UdpSessions ──► 上游 UDP
-                                      │
-回包 ◄── tun fd ◄── TunDevice(tx) ◄────┘
+入站  mixed(SOCKS5 / HTTP)  ·  TUN(smoltcp TCP + UDP)  ·  DNS(fake-ip)
+          │  解析目标地址（TUN 经 fake-ip 还原域名）
+          ▼
+      Router 规则路由（GEOSITE / GEOIP / DST-PORT / REJECT ...）
+          │  命中规则 → 出站节点或代理组
+          ▼
+      代理组解析（smart 按健康评分择点，失败时排除并换点重试）
+          │
+          ▼
+      outbound 建连 ──► TLS / 加密隧道（可选）
+          │  登记活跃连接表，实时统计上下行
+          ▼
+        双向转发
 ```
 
-```
-src/
-├── lib.rs              # 库入口：C ABI + Android JNI + 生命周期管理
-├── main.rs             # CLI 入口
-├── core.rs             # 核心调度
-├── config/             # Clash YAML 解析
-├── dns/                # 内置 DNS 服务器 + fake-ip 映射表
-├── inbound/            # socks5.rs（含 UDP ASSOCIATE）/ http.rs
-├── outbound/           # direct / shadowsocks / vmess / vless / trojan / socks5 / http / tls
-├── router/             # 规则路由（geoip.rs + geosite.rs）
-├── tun/                # Android VpnService fd 接管；tcp.rs（smoltcp 用户态 TCP/IP 栈）
-├── udp/                # UDP 会话表与回包投递
-└── proxy/              # 代理组解析
-```
-
-## 命令行构建与运行
+## 命令行运行
 
 ```bash
 cargo build --release
-./target/release/dance-rs config.example.yaml
+./target/release/dance-rs -f config.example.yaml
 ```
 
-系统代理设为 `127.0.0.1:7890`（HTTP / SOCKS5 均支持）。
+支持 `-d <dir>` 指定工作目录、`-f <yaml>` 指定配置文件、`-v` 打印版本。启动后把系统代理设为 `127.0.0.1:7890` 即可（HTTP / SOCKS5 均可）。
 
-## Android AAR 构建与接入
+### Smart 与钉钉直连示例
+
+```yaml
+proxies:
+  - name: "钉钉直连"
+    type: http
+    server: "代理地址"
+    port: 8080
+    headers:
+      With-At: im.dingtalk.com
+
+  - name: "节点 A"
+    type: ss
+    server: "1.2.3.4"
+    port: 8388
+    cipher: aes-256-gcm
+    password: "your-password"
+
+proxy-groups:
+  - name: "智能选点"
+    type: smart
+    proxies:
+      - "钉钉直连"
+      - "节点 A"
+```
+
+`With-At` 只会改写 CONNECT 请求行（例如 `CONNECT example.com:443@im.dingtalk.com HTTP/1.1`），不会作为普通请求头发出；如需自定义目标后缀，也可以直接用 `path` 字段覆盖。
+
+## Android 接入
+
+先编出各 ABI 的原生库：
 
 ```bash
 export ANDROID_NDK_HOME=/opt/android-sdk/ndk/26.1.10909125
 cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 \
   -o android/jniLibs build --release
-javac --release 8 -d android/build/classes android/src/com/github/clashrs/*.java
-jar cf android/build/classes.jar -C android/build/classes .
-# 将 AndroidManifest.xml、classes.jar、jniLibs/ 打包为 AAR
 ```
 
-方式一：直接用 AAR 内置的 `ClashRsVpnService`（已声明权限与 intent-filter）：
+两种方式任选其一：
 
-```java
-Intent intent = VpnService.prepare(context);
-if (intent != null) { startActivityForResult(intent, 1); }
-else {
-    context.startService(new Intent(context, ClashRsVpnService.class)
-            .putExtra("config", yamlConfig));
-}
-```
-
-VPN 配置中 DNS 为 `10.0.0.1`，因此 YAML 里启用内置 DNS 并监听 `10.0.0.1:53`：
-
-```yaml
-dns:
-  enable: true
-  listen: 10.0.0.1:53
-  fake-ip: true
-```
-
-方式二：自己实现 VpnService，只调 JNI 桥接：
+1. 直接使用 AAR 内置的 `ClashRsVpnService`（已声明权限与 intent-filter），通过 `putExtra("config", yamlConfig)` 启动。
+2. 自己实现 VpnService，只调 JNI 桥接：
 
 ```java
 int port = ClashRs.start(yamlConfig);                       // 仅 mixed 端口
@@ -107,16 +103,18 @@ int port = ClashRs.startWithTun(yamlConfig, pfd.getFd());   // 同时接管 VPN 
 ClashRs.stop();
 ```
 
-## 作为 Mihomo Proxy 的可选内核（v0.4.0+）
+VPN 配置中 DNS 为 `10.0.0.1`，因此 YAML 里需要启用内置 DNS 并监听 `10.0.0.1:53`：
 
-内核已适配 Mihomo Proxy 的外部内核契约，作为**预置内核**打包进 App，与内置 mihomo 并存、随时点选切换：
+```yaml
+dns:
+  enable: true
+  listen: 10.0.0.1:53
+  fake-ip: true
+```
 
-- CLI：支持 `-d <dir> -f <yaml>` 与 `-v`（版本探测）
-- TUN：从配置 `tun.file-descriptor` 接管 Android VpnService 的 fd 3
-- 控制接口：实现 `external-controller` + `secret` Bearer 鉴权，兼容 `/version`、`/configs`、`/connections`、`/proxies`、`/rules`、`/proxies/<name>`（PUT/POST 切组）、`/proxies/<name>/delay`
-- 容错：订阅中未支持的协议/代理组降级跳过，不影响整份配置加载
+## 作为 Mihomo Proxy 的内核
 
-编译成 Android arm64 ELF 并打包预置：
+内核已适配 Mihomo Proxy 的外部内核契约：`-d <dir> -f <yaml>` 启动、`-v` 版本探测、从 `tun.file-descriptor` 接管 VpnService fd、控制接口带 `secret` Bearer 鉴权。编译打包方式：
 
 ```bash
 export ANDROID_NDK_HOME=/opt/android-sdk/ndk/26.1.10909125
@@ -124,19 +122,17 @@ cargo ndk -t arm64-v8a build --release --bin dance-rs
 gzip -9 -c target/aarch64-linux-android/release/dance-rs > preset/dance-rs.gz
 ```
 
-## 已验证
+## 验证情况
 
-- **VMess KDF**：与 Xray-core `proxy/vmess/aead/kdf.go` 生成的官方向量逐字节一致
-- **端到端（mixed 端口）**：HTTP 普通代理 / SOCKS5 TCP / SOCKS5 UDP ASSOCIATE / DNS fake-ip / REJECT 规则全部通过
-- **真实 TUN 端到端（Linux tun0 路由）**：App socket → tun0 → smoltcp TCP → 规则路由 → SOCKS5 出站 → HTTP 200；单连接、串行 5 连接、4 并发连接全部通过，socket 池正常回收；同时 DNS fake-ip 与 UDP 路径不受影响
-- **单元测试**：13 项通过（规则解析、GeoIP、GEOSITE、DNS、TUN 包、TCP SYN 解析、UDP 头、VMess KDF 等）
-- **Android 交叉编译**：三个 ABI 全部通过，JNI 符号 `Java_com_github_clashrs_ClashRs_*` 完整导出
+- **单元测试**：60 项（59 通过、1 忽略），覆盖配置解析、规则、GeoIP / GEOSITE、DNS、TUN 包、协议编解码、Smart 选点、With-At CONNECT 等
+- **TUN 端到端**：顺序 300 连接 / 并发 140 连接稳定运行，TCP 槽位正常回收，无池耗尽
+- **吞吐**：10 MB 上传 / 20 MB 下载通过
+- **Smart 与直连**：With-At CONNECT 改写与节点故障时自动切换均通过单测和联调验证
+- **Android 交叉编译**：三个 ABI 全部通过，JNI 符号完整导出
 
-## 已知边界与待办
+## 已知边界
 
-- `url-test` / `fallback` 暂取首成员，未做真实延迟测速。
-- `select` 组可通过 `PUT /proxies/<name>` 切换，`url-test` / `fallback` 仍取首成员。
-- `GEOIP` 使用内置粗粒度 CN 网段，精确分流需接入 maxminddb。
-- smoltcp 的 TCP 拥塞控制为默认 Reno 简化实现，极端高丢包场景不如内核协议栈。
-- 出站暂不支持 Hysteria2 / WireGuard / Reality / SS UDP 等。
+- `GEOIP` 使用内置粗粒度 CN 网段，精确分流需要接入 maxminddb。
+- smoltcp 的 TCP 拥塞控制为简化实现，极端高丢包场景不如系统协议栈。
+- 出站代理的 UDP 转发尚不完整，TUN 下的 UDP/DNS 转发不受影响。
 - 许可证：GPL-3.0。

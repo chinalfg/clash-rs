@@ -70,16 +70,35 @@ proxies:
     server: "127.0.0.1"
     port: 8080
 
+  # 钉钉直连：With-At 只改写 CONNECT 目标行，不作为请求头发出
+  - name: "钉钉直连"
+    type: http
+    server: "代理地址"
+    port: 8080
+    headers:
+      With-At: im.dingtalk.com
+
 # 代理组
 proxy-groups:
   - name: "PROXY"
     type: select
     proxies:
+      - "智能选点"
       - "vmess-01"
       - "vless-01"
       - "trojan-01"
       - "ss-hk"
       - "socks5-relay"
+
+  # 轻量 Smart：按延迟/抖动/成功率打分，失败自动退避并换点重试
+  - name: "智能选点"
+    type: smart
+    proxies:
+      - "钉钉直连"
+      - "vmess-01"
+      - "vless-01"
+      - "trojan-01"
+      - "ss-hk"
 
 # 路由规则（自上而下匹配，命中即停止；支持 REJECT）
 rules:
