@@ -297,6 +297,28 @@ pub enum Proxy {
         #[serde(alias = "congestion-control", default)]
         congestion_control: Option<String>,
     },
+    /// WireGuard（Noise_IKpsk2 + 用户态 TCP/IP 栈）。
+    #[serde(rename = "wireguard", alias = "wg")]
+    Wireguard {
+        name: String,
+        server: String,
+        port: u16,
+        ip: String,
+        #[serde(default)]
+        ipv6: Option<String>,
+        #[serde(alias = "private-key")]
+        private_key: String,
+        #[serde(alias = "public-key")]
+        public_key: String,
+        #[serde(alias = "preshared-key", default)]
+        preshared_key: Option<String>,
+        #[serde(default)]
+        reserved: Option<Vec<u8>>,
+        #[serde(default)]
+        mtu: Option<usize>,
+        #[serde(default)]
+        udp: bool,
+    },
     /// 暂不支持的协议类型：保留名称以便界面展示，选中时给出明确错误。
     Unsupported { name: String, kind: String },
 }
@@ -355,6 +377,7 @@ impl Proxy {
             | Proxy::Dns { name }
             | Proxy::Hysteria2 { name, .. }
             | Proxy::Tuic { name, .. }
+            | Proxy::Wireguard { name, .. }
             | Proxy::Unsupported { name, .. } => name,
         }
     }

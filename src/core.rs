@@ -130,11 +130,12 @@ impl Core {
     }
 
     /// 按路由规则建立到目标出站连接（REJECT 返回错误）。
-    pub async fn connect_target(
+    /// 按当前模式与路由规则选出实际出站节点（TCP / UDP 共用）。
+    pub async fn select_proxy_for(
         &self,
         target: &Target,
         src_ip: Option<IpAddr>,
-    ) -> anyhow::Result<OutboundConn> {
+    ) -> anyhow::Result<Proxy> {
         let ctx = RouteContext {
             host: &target.host,
             port: target.port,
@@ -158,6 +159,15 @@ impl Core {
         let sel = self.selected.read().unwrap().clone();
         let proxy = resolve_groups_with_selected(&selected, &self.proxies, &self.groups, &sel)?;
         tracing::debug!("{}:{} -> {selected}", target.host, target.port);
+        Ok(proxy)
+    }
+
+    pub async fn connect_target(
+        &self,
+        target: &Target,
+        src_ip: Option<IpAddr>,
+    ) -> anyhow::Result<OutboundConn> {
+        let proxy = self.select_proxy_for(target, src_ip).await?;
         connect_outbound(&proxy, target).await
     }
 
@@ -221,6 +231,7 @@ impl Core {
                 Proxy::Dns { .. } => "Dns",
                 Proxy::Hysteria2 { .. } => "Hysteria2",
                 Proxy::Tuic { .. } => "TuIC",
+                Proxy::Wireguard { .. } => "WireGuard",
                 Proxy::Unsupported { kind, .. } => kind.as_str(),
             };
             map.insert(

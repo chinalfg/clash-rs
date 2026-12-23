@@ -288,7 +288,7 @@ async fn handle_packet(
     let key = SocketAddr::new(IpAddr::V4(client_v4), sport);
     let _ = core
         .udp_sessions
-        .send(key, sink, &target, data, wrap)
+        .send(&core, key, sink, &target, data, wrap)
         .await;
 }
 

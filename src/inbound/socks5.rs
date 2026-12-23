@@ -83,7 +83,7 @@ async fn handle_udp_associate(stream: &mut TcpStream, core: Arc<Core>) -> anyhow
                         });
                     });
                     core.udp_sessions
-                        .send(peer, sink, &target, payload, build_udp_datagram)
+                        .send(&core, peer, sink, &target, payload, build_udp_datagram)
                         .await
                         .ok();
                 }

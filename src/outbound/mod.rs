@@ -12,6 +12,7 @@ pub mod tls;
 pub mod trojan;
 pub mod vless;
 pub mod vmess;
+pub mod wireguard;
 
 use std::io;
 use std::net::IpAddr;
@@ -214,6 +215,8 @@ pub enum OutboundConn {
     Vmess(vmess::VmessConn),
     /// `type: dns` 出站：把 TCP:53 的 DNS 查询交给内置 DNS 或上游 DNS。
     DnsHijack,
+    /// WireGuard 隧道内的 TCP 流。
+    Wireguard(wireguard::WgStream),
 }
 
 impl OutboundConn {
@@ -235,6 +238,12 @@ impl OutboundConn {
             OutboundConn::Shadowsocks2022(ss) => ss.relay(client).await,
             OutboundConn::Vmess(vm) => vm.relay(client).await,
             OutboundConn::DnsHijack => relay_dns_hijack(client).await,
+            OutboundConn::Wireguard(mut stream) => {
+                let (a, b) = tokio::io::copy_bidirectional(&mut client, &mut stream).await?;
+                crate::core::TRAFFIC.add_up(a);
+                crate::core::TRAFFIC.add_down(b);
+                Ok(())
+            }
         };
         crate::core::TRAFFIC.conn_close();
         result
@@ -477,6 +486,31 @@ pub async fn connect_outbound(proxy: &Proxy, target: &Target) -> anyhow::Result<
             Ok(OutboundConn::Plain(ProxyStream::Tuic(
                 tuic::connect(&node, target).await?,
             )))
+        }
+        Proxy::Wireguard {
+            server,
+            port,
+            ip,
+            private_key,
+            public_key,
+            preshared_key,
+            reserved,
+            mtu,
+            ..
+        } => {
+            let node = wireguard::build_node(
+                server,
+                *port,
+                ip,
+                private_key,
+                public_key,
+                preshared_key.as_deref(),
+                reserved.as_deref(),
+                *mtu,
+            )?;
+            Ok(OutboundConn::Wireguard(
+                wireguard::connect(&node, target).await?,
+            ))
         }
         Proxy::Unsupported { name, kind } => {
             anyhow::bail!("unsupported proxy protocol: {name} ({kind})")
