@@ -1,0 +1,50 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install build deps (boring-sys)
+        run: sudo apt-get update && sudo apt-get install -y cmake clang libclang-dev pkg-config
+      - uses: Swatinem/rust-cache@v2
+      - name: cargo test
+        run: cargo test --release
+
+  android-arm64:
+    runs-on: ubuntu-latest
+    needs: test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - name: Install build deps (boring-sys)
+        run: sudo apt-get update && sudo apt-get install -y cmake clang libclang-dev pkg-config
+      - uses: android-actions/setup-android@v3
+      - name: Install NDK
+        run: sdkmanager "ndk;26.1.10909125"
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --locked
+      - uses: Swatinem/rust-cache@v2
+      - name: Build arm64 Android binary + AAR lib
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/26.1.10909125
+        run: |
+          cargo ndk -t arm64-v8a -o android/jniLibs build --release
+          cargo ndk -t arm64-v8a build --release --bin dance-rs || true
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dance-rs-android-arm64
+          path: |
+            android/jniLibs/**
+            target/aarch64-linux-android/release/dance-rs
+          if-no-files-found: warn
