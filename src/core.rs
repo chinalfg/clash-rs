@@ -2,10 +2,14 @@
 
 use std::collections::HashMap;
 use std::net::IpAddr;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::task::{Context, Poll};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 
 use crate::config::{Config, Proxy, ProxyGroup, RuleKind, SnifferConfig};
@@ -60,6 +64,249 @@ impl TrafficStats {
     }
 }
 
+// ------------------------------------------------------------------ 活跃连接表
+
+/// 一条活跃连接（/connections 与 App 实时会话的数据来源）。
+pub struct ActiveConnection {
+    pub id: u64,
+    pub host: String,
+    pub port: u16,
+    pub inbound: String,
+    pub source_ip: Option<IpAddr>,
+    pub sniff_host: Option<String>,
+    pub dns_mode: Option<String>,
+    pub rule: String,
+    pub rule_payload: String,
+    pub chains: Vec<String>,
+    pub start_ms: u64,
+    upload: AtomicU64,
+    download: AtomicU64,
+    closed: AtomicBool,
+}
+
+impl ActiveConnection {
+    fn to_json(&self) -> Value {
+        let dest_ip = if self.host.parse::<IpAddr>().is_ok() {
+            self.host.clone()
+        } else {
+            String::new()
+        };
+        json!({
+            "id": self.id.to_string(),
+            "metadata": {
+                "network": "tcp",
+                "type": self.inbound,
+                "sourceIP": self.source_ip.map(|ip| ip.to_string()).unwrap_or_default(),
+                "sourcePort": "",
+                "destinationIP": dest_ip,
+                "destinationPort": self.port.to_string(),
+                "host": self.host,
+                "process": "",
+                "dnsMode": self.dns_mode.clone().unwrap_or_default(),
+                "sniffHost": self.sniff_host.clone().unwrap_or_default(),
+                "inboundName": self.inbound,
+            },
+            "upload": self.upload.load(Ordering::Relaxed),
+            "download": self.download.load(Ordering::Relaxed),
+            "start": self.start_ms,
+            "chains": self.chains,
+            "rule": self.rule,
+            "rulePayload": self.rule_payload,
+        })
+    }
+}
+
+struct ConnRegistry {
+    next_id: AtomicU64,
+    conns: Mutex<HashMap<u64, Arc<ActiveConnection>>>,
+}
+
+fn conn_registry() -> &'static ConnRegistry {
+    static REG: OnceLock<ConnRegistry> = OnceLock::new();
+    REG.get_or_init(|| ConnRegistry {
+        next_id: AtomicU64::new(1),
+        conns: Mutex::new(HashMap::new()),
+    })
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+#[allow(clippy::too_many_arguments)]
+fn open_connection(
+    host: String,
+    port: u16,
+    inbound: &str,
+    source_ip: Option<IpAddr>,
+    sniff_host: Option<String>,
+    dns_mode: Option<String>,
+    rule: String,
+    rule_payload: String,
+    chains: Vec<String>,
+) -> Arc<ActiveConnection> {
+    let reg = conn_registry();
+    let id = reg.next_id.fetch_add(1, Ordering::Relaxed);
+    let conn = Arc::new(ActiveConnection {
+        id,
+        host,
+        port,
+        inbound: inbound.to_string(),
+        source_ip,
+        sniff_host,
+        dns_mode,
+        rule,
+        rule_payload,
+        chains,
+        start_ms: now_ms(),
+        upload: AtomicU64::new(0),
+        download: AtomicU64::new(0),
+        closed: AtomicBool::new(false),
+    });
+    if let Ok(mut map) = reg.conns.lock() {
+        map.insert(id, conn.clone());
+    }
+    conn
+}
+
+fn connection_snapshots() -> Vec<Arc<ActiveConnection>> {
+    conn_registry()
+        .conns
+        .lock()
+        .map(|map| map.values().cloned().collect())
+        .unwrap_or_default()
+}
+
+/// 关闭指定连接的转发（标记 closed 并从列表移除）。
+pub fn close_connection(id: &str) -> bool {
+    let Ok(id) = id.parse::<u64>() else {
+        return false;
+    };
+    let reg = conn_registry();
+    let removed = reg.conns.lock().ok().and_then(|mut map| map.remove(&id));
+    if let Some(conn) = removed {
+        conn.closed.store(true, Ordering::Relaxed);
+        true
+    } else {
+        false
+    }
+}
+
+/// 关闭全部活跃连接（DELETE /connections）。
+pub fn close_all_connections() {
+    let reg = conn_registry();
+    if let Ok(mut map) = reg.conns.lock() {
+        for conn in map.values() {
+            conn.closed.store(true, Ordering::Relaxed);
+        }
+        map.clear();
+    }
+}
+
+/// 连接结束（relay 返回 / 任务被取消）时自动从列表移除。
+struct ConnGuard {
+    id: u64,
+}
+
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = conn_registry().conns.lock() {
+            map.remove(&self.id);
+        }
+    }
+}
+
+/// 已被追踪的出站连接：relay 期间累计该连接的上下行字节数。
+pub struct TrackedConn {
+    inner: OutboundConn,
+    record: Arc<ActiveConnection>,
+    guard: ConnGuard,
+}
+
+impl TrackedConn {
+    pub async fn relay<C>(self, client: C) -> anyhow::Result<()>
+    where
+        C: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let TrackedConn {
+            inner,
+            record,
+            guard,
+        } = self;
+        let tracked = TrackedClient { inner: client, record };
+        let result = inner.relay(tracked).await;
+        drop(guard);
+        result
+    }
+}
+
+/// 客户端流包装：读（上传）/写（下载）分别累计到对应连接记录。
+struct TrackedClient<C> {
+    inner: C,
+    record: Arc<ActiveConnection>,
+}
+
+impl<C: AsyncRead + Unpin> AsyncRead for TrackedClient<C> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        if this.record.closed.load(Ordering::Relaxed) {
+            return Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "connection closed",
+            )));
+        }
+        let before = buf.filled().len();
+        let res = Pin::new(&mut this.inner).poll_read(cx, buf);
+        if let Poll::Ready(Ok(())) = &res {
+            let n = buf.filled().len().saturating_sub(before);
+            if n > 0 {
+                this.record.upload.fetch_add(n as u64, Ordering::Relaxed);
+            }
+        }
+        res
+    }
+}
+
+impl<C: AsyncWrite + Unpin> AsyncWrite for TrackedClient<C> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let this = self.get_mut();
+        if this.record.closed.load(Ordering::Relaxed) {
+            return Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "connection closed",
+            )));
+        }
+        let res = Pin::new(&mut this.inner).poll_write(cx, buf);
+        if let Poll::Ready(Ok(n)) = &res {
+            if *n > 0 {
+                this.record
+                    .download
+                    .fetch_add(*n as u64, Ordering::Relaxed);
+            }
+        }
+        res
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+
 /// 活跃连接记录（供 /connections 显示）。
 pub struct ConnInfo {
     pub id: String,
@@ -101,6 +348,8 @@ pub struct ConnMeta {
     pub process: Option<String>,
     /// 嗅探还原的域名：参与路由匹配，拨号仍用原目标（除非 override-destination）。
     pub sniffed_host: Option<String>,
+    /// 入站名称（TUN / Mixed / HTTP），显示在连接详情里。
+    pub inbound: Option<String>,
 }
 
 impl Core {
@@ -188,6 +437,15 @@ impl Core {
         target: &Target,
         meta: &ConnMeta,
     ) -> anyhow::Result<Resolved> {
+        Ok(self.select_with_rule(target, meta).await?.0)
+    }
+
+    /// 同 select_resolved，但额外返回命中的规则（供连接列表展示）。
+    async fn select_with_rule(
+        &self,
+        target: &Target,
+        meta: &ConnMeta,
+    ) -> anyhow::Result<(Resolved, crate::router::RuleHit)> {
         // 嗅探域名只参与路由；override-destination 时也用作选节点哈希键。
         let route_host = meta.sniffed_host.as_deref().unwrap_or(&target.host);
         let ctx = RouteContext {
@@ -202,16 +460,33 @@ impl Core {
             .read()
             .map(|m| m.clone())
             .unwrap_or_else(|_| "rule".to_string());
-        let selected = if mode.eq_ignore_ascii_case("direct") {
-            "DIRECT".to_string()
+        let (selected, hit) = if mode.eq_ignore_ascii_case("direct") {
+            (
+                "DIRECT".to_string(),
+                crate::router::RuleHit {
+                    kind: "Match",
+                    payload: String::new(),
+                    target: "DIRECT".to_string(),
+                },
+            )
         } else if mode.eq_ignore_ascii_case("global") {
-            self.groups
+            let name = self
+                .groups
                 .keys()
                 .next()
                 .cloned()
-                .unwrap_or_else(|| "DIRECT".to_string())
+                .unwrap_or_else(|| "DIRECT".to_string());
+            (
+                name.clone(),
+                crate::router::RuleHit {
+                    kind: "Match",
+                    payload: String::new(),
+                    target: name,
+                },
+            )
         } else {
-            self.router.route(&ctx).await
+            let hit = self.router.route_with_rule(&ctx).await;
+            (hit.target.clone(), hit)
         };
         if selected.eq_ignore_ascii_case("REJECT") {
             anyhow::bail!("rejected by rule: {}:{}", target.host, target.port);
@@ -227,7 +502,56 @@ impl Core {
         };
         let resolved = resolve(&selected, &self.proxies, &self.groups, &sel, &pick)?;
         tracing::debug!("{}:{} -> {selected}", target.host, target.port);
-        Ok(resolved)
+        Ok((resolved, hit))
+    }
+
+    /// 建立连接并登记到活跃连接表（供 /connections 与 App 实时会话显示）。
+    pub async fn connect_tracked(
+        &self,
+        target: &Target,
+        meta: &ConnMeta,
+    ) -> anyhow::Result<TrackedConn> {
+        let (resolved, hit) = self.select_with_rule(target, meta).await?;
+        let dial_target;
+        let dial = if self.sniffer.override_destination {
+            match &meta.sniffed_host {
+                Some(host) => {
+                    dial_target = Target {
+                        host: host.clone(),
+                        port: target.port,
+                    };
+                    &dial_target
+                }
+                None => target,
+            }
+        } else {
+            target
+        };
+        let chains: Vec<String> = match &resolved {
+            Resolved::Single(p) => vec![p.name().to_string()],
+            Resolved::Relay(chain) => chain.iter().map(|p| p.name().to_string()).collect(),
+        };
+        let inner = match &resolved {
+            Resolved::Single(proxy) => connect_outbound(proxy, dial).await?,
+            Resolved::Relay(chain) => connect_relay(chain, dial).await?,
+        };
+        let record = open_connection(
+            target.host.clone(),
+            target.port,
+            meta.inbound.as_deref().unwrap_or("TUN"),
+            meta.src_ip,
+            meta.sniffed_host.clone(),
+            self.dns_state.as_ref().map(|_| "fake-ip".to_string()),
+            hit.kind.to_string(),
+            hit.payload,
+            chains,
+        );
+        let id = record.id;
+        Ok(TrackedConn {
+            inner,
+            record,
+            guard: ConnGuard { id },
+        })
     }
 
     /// 单节点版选择（UDP 等不支持 relay 的路径；relay 组取最后一跳）。
@@ -313,6 +637,7 @@ impl Core {
         let mut meta = ConnMeta {
             src_ip,
             in_port: Some(self.mixed_port),
+            inbound: Some("Mixed".to_string()),
             ..Default::default()
         };
         // IP 直连时 peek 首包嗅探域名（不消费字节，转发不受影响）。
@@ -322,7 +647,7 @@ impl Core {
                 tracing::debug!("sniffed {}:{} -> {host}", target.host, target.port);
             }
         }
-        let conn = self.connect_target_meta(&target, &meta).await?;
+        let conn = self.connect_tracked(&target, &meta).await?;
         conn.relay(client).await
     }
 
@@ -398,10 +723,14 @@ impl Core {
 
     pub fn connections_json(&self) -> Value {
         let (up, down, _active) = TRAFFIC.totals();
+        let connections: Vec<Value> = connection_snapshots()
+            .iter()
+            .map(|c| c.to_json())
+            .collect();
         json!({
             "downloadTotal": down,
             "uploadTotal": up,
-            "connections": vec![Value::Null; 0]
+            "connections": connections
         })
     }
 

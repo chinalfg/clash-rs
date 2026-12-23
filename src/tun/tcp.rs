@@ -509,6 +509,7 @@ async fn bridge(
     // IP 直连时先等首包嗅探域名（缓冲首包，连接后原样转发，不丢字节）。
     let mut meta = crate::core::ConnMeta {
         src_ip: Some(src_ip),
+        inbound: Some("TUN".to_string()),
         ..Default::default()
     };
     let mut buffered: Vec<u8> = Vec::new();
@@ -524,7 +525,7 @@ async fn bridge(
             }
         }
     }
-    let conn = match core.connect_target_meta(&target, &meta).await {
+    let conn = match core.connect_tracked(&target, &meta).await {
         Ok(c) => c,
         Err(e) => {
             tracing::debug!("TUN TCP connect {}:{} failed: {e:#}", target.host, target.port);

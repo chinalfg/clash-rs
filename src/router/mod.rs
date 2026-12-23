@@ -35,6 +35,38 @@ impl<'a> RouteContext<'a> {
     }
 }
 
+/// 一次路由命中的规则信息（连接列表展示用）。
+#[derive(Debug, Clone)]
+pub struct RuleHit {
+    pub kind: &'static str,
+    pub payload: String,
+    pub target: String,
+}
+
+/// 规则类型的 mihomo 风格名称。
+pub fn rule_kind_str(kind: RuleKind) -> &'static str {
+    match kind {
+        RuleKind::Domain => "Domain",
+        RuleKind::DomainSuffix => "DomainSuffix",
+        RuleKind::DomainKeyword => "DomainKeyword",
+        RuleKind::DomainRegex => "DomainRegex",
+        RuleKind::IpCidr => "IPCIDR",
+        RuleKind::GeoIp => "GeoIP",
+        RuleKind::GeoSite => "GeoSite",
+        RuleKind::DstPort => "DstPort",
+        RuleKind::InPort => "InPort",
+        RuleKind::SrcIpCidr => "SrcIPCIDR",
+        RuleKind::ProcessName => "ProcessName",
+        RuleKind::ProcessPath => "ProcessPath",
+        RuleKind::And => "AND",
+        RuleKind::Or => "OR",
+        RuleKind::Not => "NOT",
+        RuleKind::RuleSet => "RuleSet",
+        RuleKind::Match => "Match",
+        RuleKind::Unknown => "Unknown",
+    }
+}
+
 pub struct Router {
     rules: Vec<Rule>,
     /// 未命中任何规则时的兜底目标（默认 DIRECT）。
@@ -75,13 +107,26 @@ impl Router {
 
     /// 返回命中的出站/组名（"REJECT" 表示拒绝连接）。
     pub async fn route(&self, ctx: &RouteContext<'_>) -> String {
+        self.route_with_rule(ctx).await.target
+    }
+
+    /// 返回命中的规则与目标（供活跃连接的 rule / rulePayload 展示）。
+    pub async fn route_with_rule(&self, ctx: &RouteContext<'_>) -> RuleHit {
         let host_lower = ctx.host.to_ascii_lowercase();
         for rule in &self.rules {
             if rule_matches(rule, &host_lower, ctx, &self.providers).await {
-                return rule.target.clone();
+                return RuleHit {
+                    kind: rule_kind_str(rule.kind),
+                    payload: rule.payload.clone(),
+                    target: rule.target.clone(),
+                };
             }
         }
-        self.default_target.clone()
+        RuleHit {
+            kind: "Match",
+            payload: String::new(),
+            target: self.default_target.clone(),
+        }
     }
 }
 

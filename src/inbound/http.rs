@@ -6,7 +6,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 use crate::core::Core;
-use crate::outbound::{OutboundConn, Target};
+use crate::outbound::Target;
 
 pub async fn handle(mut stream: TcpStream, core: Arc<Core>) -> anyhow::Result<()> {
     // 读取请求头直到 "\r\n\r\n"。
@@ -68,27 +68,22 @@ pub async fn handle(mut stream: TcpStream, core: Arc<Core>) -> anyhow::Result<()
     let target = Target { host, port };
     let rest = head[request_line.len()..].to_string();
     let rewritten = format!("{method} {path} {version}{rest}");
-    let conn = core.connect_target(&target, src_ip).await?;
-    match conn {
-        OutboundConn::Plain(mut out) => {
-            out.write_all(rewritten.as_bytes()).await?;
-            let _ = tokio::io::copy_bidirectional(&mut stream, &mut out).await?;
-            stream.shutdown().await.ok();
-            Ok(())
-        }
-        other => {
-            // 加密出站（SS/VMess/VLESS 等）同样支持普通 HTTP：用 duplex 桥接读写。
-            let (mut client, server) = tokio::io::duplex(64 * 1024);
-            let relay = tokio::spawn(async move {
-                let _ = other.relay(server).await;
-            });
-            client.write_all(rewritten.as_bytes()).await?;
-            let _ = tokio::io::copy_bidirectional(&mut stream, &mut client).await;
-            relay.abort();
-            stream.shutdown().await.ok();
-            Ok(())
-        }
-    }
+    let meta = crate::core::ConnMeta {
+        src_ip,
+        inbound: Some("HTTP".to_string()),
+        ..Default::default()
+    };
+    let conn = core.connect_tracked(&target, &meta).await?;
+    // 明文或加密出站统一用 duplex 桥接：先写入改写后的请求行，再双向转发。
+    let (mut client, server) = tokio::io::duplex(64 * 1024);
+    let relay = tokio::spawn(async move {
+        let _ = conn.relay(server).await;
+    });
+    client.write_all(rewritten.as_bytes()).await?;
+    let _ = tokio::io::copy_bidirectional(&mut stream, &mut client).await;
+    stream.shutdown().await.ok();
+    relay.abort();
+    Ok(())
 }
 
 fn parse_http_uri(uri: &str) -> Option<(String, u16, String)> {

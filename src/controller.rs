@@ -278,7 +278,10 @@ async fn route(method: &str, raw_path: &str, body: &[u8], core: &Arc<Core>) -> (
             (204, json!({}))
         }
         ("GET", "/connections") => (200, core.connections_json()),
-        ("DELETE", "/connections") => (204, json!({})),
+        ("DELETE", "/connections") => {
+            crate::core::close_all_connections();
+            (204, json!({}))
+        }
         ("GET", "/proxies") => (200, core.proxies_json()),
         ("GET", "/rules") => (200, core.rules_json()),
         ("GET", "/providers/proxies") => (200, core.providers_json()),
@@ -319,7 +322,10 @@ async fn route(method: &str, raw_path: &str, body: &[u8], core: &Arc<Core>) -> (
                 (404, json!({"detail": "proxy not found"}))
             }
         }
-        ("DELETE", p) if p.starts_with("/connections/") => (204, json!({})),
+        ("DELETE", p) if p.starts_with("/connections/") => {
+            crate::core::close_connection(&p["/connections/".len()..]);
+            (204, json!({}))
+        }
         _ => (404, json!({"detail": "not found"})),
     }
 }

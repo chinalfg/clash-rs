@@ -289,7 +289,7 @@ impl OutboundConn {
     }
 }
 
-/// 客户端流计数包装：读到的数据计入下行，写出的数据计入上行。
+/// 客户端流计数包装：从客户端读到的是上行，写入客户端的是下行。
 struct CountingStream<C> {
     inner: C,
 }
@@ -305,7 +305,7 @@ impl<C: AsyncRead + Unpin> AsyncRead for CountingStream<C> {
         if let Poll::Ready(Ok(())) = &result {
             let n = buf.filled().len().saturating_sub(before);
             if n > 0 {
-                crate::core::TRAFFIC.add_down(n as u64);
+                crate::core::TRAFFIC.add_up(n as u64);
             }
         }
         result
@@ -321,7 +321,7 @@ impl<C: AsyncWrite + Unpin> AsyncWrite for CountingStream<C> {
         let result = Pin::new(&mut self.get_mut().inner).poll_write(cx, buf);
         if let Poll::Ready(Ok(n)) = &result {
             if *n > 0 {
-                crate::core::TRAFFIC.add_up(*n as u64);
+                crate::core::TRAFFIC.add_down(*n as u64);
             }
         }
         result
