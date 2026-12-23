@@ -151,6 +151,7 @@ fn detect_level(line: &str) -> &'static str {
 /// 初始化 tracing：fmt 输出进日志缓冲。重复调用安全（try_init）。
 pub fn init_tracing() {
     let _ = tracing_subscriber::fmt()
+        .with_ansi(false)
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),

@@ -680,7 +680,7 @@ dependencies = [
 
 [[package]]
 name = "dance-rs"
-version = "0.5.12"
+version = "0.5.13"
 dependencies = [
  "aes 0.8.4",
  "aes-gcm 0.10.3",
@@ -1626,7 +1626,7 @@ checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
 name = "meta-config"
-version = "0.5.12"
+version = "0.5.13"
 dependencies = [
  "aes 0.8.4",
  "anyhow",
@@ -1645,7 +1645,7 @@ dependencies = [
 
 [[package]]
 name = "meta-protocol"
-version = "0.5.12"
+version = "0.5.13"
 dependencies = [
  "aes-gcm 0.10.3",
  "anyhow",

@@ -34,11 +34,17 @@ use tokio::sync::mpsc;
 use crate::core::Core;
 use crate::outbound::Target;
 
-const MAX_SOCKETS: usize = 64;
-const SOCKET_BUFFER: usize = 64 * 1024;
+// 手机端并发连接远比桌面多（浏览器 + 各 App 同时走 VPN），160 个槽位更贴近实际；
+// 单槽缓冲降为 32KB，总内存与原先 64×64KB 持平（约 10MB）。
+const MAX_SOCKETS: usize = 160;
+const SOCKET_BUFFER: usize = 32 * 1024;
 const MTU: usize = 1500;
 const CHANNEL_CAP: usize = 64;
 const TCP_KEEP_IDLE: Duration = Duration::from_secs(120);
+/// 连接进入关闭流程后的宽限期，超过即强制回收槽位（正常 ACK/FIN 远小于 3 秒）。
+const CLOSE_GRACE_MS: i64 = 3_000;
+/// 只收到 SYN 未完成握手的最长等待时间。
+const HANDSHAKE_TIMEOUT_MS: i64 = 10_000;
 
 /// smoltcp 发出的待写入 TUN 的原始 IP 包。
 struct TunRxToken {
@@ -131,6 +137,8 @@ struct Slot {
     fin_sent: bool,
     /// 分配时间（毫秒），用于清理僵死的 Listen socket。
     created_ms: i64,
+    /// 进入关闭流程的时间（毫秒），用于在宽限期后强制回收槽位。
+    closing_ms: i64,
 }
 
 impl Slot {
@@ -143,6 +151,7 @@ impl Slot {
             eof_sent: false,
             fin_sent: false,
             created_ms: 0,
+            closing_ms: 0,
         }
     }
 
@@ -163,6 +172,8 @@ pub struct TcpStack {
     slots: Vec<Slot>,
     /// 写回 TUN 时 EAGAIN 暂存的数据包。
     pending_tx: VecDeque<Vec<u8>>,
+    /// 上次因槽位耗尽打印告警的时间，避免刷屏。
+    last_exhausted_ms: i64,
 }
 
 impl TcpStack {
@@ -208,6 +219,7 @@ impl TcpStack {
             handles,
             slots,
             pending_tx: VecDeque::new(),
+            last_exhausted_ms: 0,
         }
     }
 
@@ -230,7 +242,12 @@ impl TcpStack {
 
     fn allocate(&mut self, src: IpAddr, sport: u16, dst: IpAddr, dport: u16) {
         let Some(idx) = self.slots.iter().position(|s| s.tuple.is_none()) else {
-            tracing::warn!("TUN TCP socket pool exhausted");
+            let now = now_ms();
+            if now - self.last_exhausted_ms > 3_000 {
+                self.last_exhausted_ms = now;
+                let in_use = self.slots.iter().filter(|s| s.tuple.is_some()).count();
+                tracing::warn!("TUN TCP socket pool exhausted ({in_use}/{MAX_SOCKETS} in use)");
+            }
             return;
         };
         let handle = self.handles[idx];
@@ -273,12 +290,25 @@ impl TcpStack {
                 }
                 continue;
             }
-            // 僵死的 Listen socket（只收到 SYN 未握手）超过 10 秒回收。
-            if state == State::Listen && now - self.slots[idx].created_ms > 10_000 {
+            // TIME_WAIT 已完成双向 FIN 交换，立即回收槽位给新连接（否则高峰并发易占满）。
+            if state == State::TimeWait && self.slots[idx].tuple.is_some() {
+                self.slots[idx].reset(handle, &mut self.sockets);
+                continue;
+            }
+            // 僵死的 Listen / SynReceived（只收到 SYN 未完成握手）超过 10 秒回收。
+            if matches!(state, State::Listen | State::SynReceived)
+                && now - self.slots[idx].created_ms > HANDSHAKE_TIMEOUT_MS
+            {
                 self.slots[idx].reset(handle, &mut self.sockets);
                 continue;
             }
             if self.slots[idx].tuple.is_none() {
+                continue;
+            }
+
+            // 关闭流程超过宽限期仍未收敛（对端不回 FIN/ACK 等）→ 强制回收，避免占满连接槽。
+            if self.slots[idx].closing_ms > 0 && now - self.slots[idx].closing_ms > CLOSE_GRACE_MS {
+                self.slots[idx].reset(handle, &mut self.sockets);
                 continue;
             }
 
@@ -316,6 +346,9 @@ impl TcpStack {
             }
             if matches!(state, State::CloseWait | State::Closing) && !self.slots[idx].fin_sent {
                 self.slots[idx].fin_sent = true;
+                if self.slots[idx].closing_ms == 0 {
+                    self.slots[idx].closing_ms = now;
+                }
                 let sock = self.sockets.get_mut::<TcpSocket>(handle);
                 let _ = sock.close();
             }
@@ -330,6 +363,9 @@ impl TcpStack {
                             FromBridge::Close => {
                                 if !slot.fin_sent {
                                     slot.fin_sent = true;
+                                    if slot.closing_ms == 0 {
+                                        slot.closing_ms = now;
+                                    }
                                     let sock = self.sockets.get_mut::<TcpSocket>(handle);
                                     let _ = sock.close();
                                 }
@@ -351,6 +387,23 @@ impl TcpStack {
                         }
                         _ => break,
                     }
+                }
+            }
+
+            // 3.5) bridge 任务已退出且响应数据全部写入 smoltcp 后，再向客户端发 FIN，
+            // 避免丢失代理最后的响应字节（例如上传完成后的 200 应答）。
+            if !self.slots[idx].fin_sent && self.slots[idx].pending_out.is_empty() {
+                let bridge_done = self.slots[idx]
+                    .from_bridge
+                    .as_ref()
+                    .is_some_and(|rx| rx.is_closed() && rx.is_empty());
+                if bridge_done {
+                    self.slots[idx].fin_sent = true;
+                    if self.slots[idx].closing_ms == 0 {
+                        self.slots[idx].closing_ms = now;
+                    }
+                    let sock = self.sockets.get_mut::<TcpSocket>(handle);
+                    let _ = sock.close();
                 }
             }
 

@@ -1102,7 +1102,7 @@ sniffer:
       ports: [80, "8080-8880"]
       override-destination: true
     TLS:
-      ports: [8443]
+      ports: [9443]
     QUIC: [444]
     SSH: 22
 "#;
@@ -1113,6 +1113,7 @@ sniffer:
         assert_eq!(cfg.sniffer.protocol_for(8880), Some("HTTP"));
         assert_eq!(cfg.sniffer.protocol_for(8881), None);
         assert_eq!(cfg.sniffer.protocol_for(8443), Some("HTTP"));
+        assert_eq!(cfg.sniffer.protocol_for(9443), Some("TLS"));
         assert!(cfg.sniffer.sniff.get("QUIC").unwrap().contains(444));
         assert!(cfg.sniffer.sniff.get("SSH").unwrap().contains(22));
         assert!(!cfg.sniffer.sniff.get("SSH").unwrap().contains(23));
