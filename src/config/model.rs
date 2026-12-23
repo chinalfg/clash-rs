@@ -16,6 +16,9 @@ pub struct Config {
     /// 是否允许局域网访问。
     #[serde(alias = "allow-lan")]
     pub allow_lan: bool,
+    /// 是否启用 IPv6（双栈监听、TUN IPv6、DNS AAAA）。
+    #[serde(default)]
+    pub ipv6: bool,
     /// 运行模式（rule / global / direct），第一版按 rule 处理。
     pub mode: String,
     /// 出站代理节点（未知协议降级为 Unsupported，不阻塞整份配置加载）。
@@ -56,6 +59,7 @@ impl Default for Config {
         Self {
             mixed_port: 7890,
             allow_lan: false,
+            ipv6: false,
             mode: "rule".to_string(),
             proxies: Vec::new(),
             proxy_groups: Vec::new(),
@@ -239,6 +243,11 @@ pub enum Proxy {
         client_fingerprint: Option<String>,
         #[serde(alias = "reality-opts", default)]
         reality_opts: Option<RealityOpts>,
+        /// 传输方式（tcp / ws / grpc）。
+        #[serde(default)]
+        network: Option<String>,
+        #[serde(alias = "ws-opts", default)]
+        ws_opts: Option<WsOpts>,
     },
     /// Trojan（必须 TLS）。
     #[serde(rename = "trojan")]

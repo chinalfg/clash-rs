@@ -171,6 +171,10 @@ pub async fn connect(node: &Hysteria2Node, target: &Target) -> anyhow::Result<Qu
 
     let quic_crypto = quinn::crypto::rustls::QuicClientConfig::try_from(rustls_cfg)?;
     let client_cfg = quinn::ClientConfig::new(Arc::new(quic_crypto));
+    let addr = tokio::net::lookup_host((node.server.as_str(), node.port))
+        .await?
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("resolve hysteria2 server failed"))?;
     let mut endpoint = if node
         .obfs
         .as_deref()
@@ -180,7 +184,7 @@ pub async fn connect(node: &Hysteria2Node, target: &Target) -> anyhow::Result<Qu
         if pwd.is_empty() {
             anyhow::bail!("hysteria2 salamander requires obfs-password");
         }
-        let sock = tokio::net::UdpSocket::bind("0.0.0.0:0").await?;
+        let sock = crate::net::bind_udp_for(addr).await?;
         let wrapped = Arc::new(salamander::SalamanderUdpSocket::new(sock, pwd));
         quinn::Endpoint::new_with_abstract_socket(
             quinn::EndpointConfig::default(),
@@ -189,14 +193,15 @@ pub async fn connect(node: &Hysteria2Node, target: &Target) -> anyhow::Result<Qu
             Arc::new(quinn::TokioRuntime),
         )?
     } else {
-        quinn::Endpoint::client("0.0.0.0:0".parse()?)?
+        let bind: std::net::SocketAddr = if addr.is_ipv6() {
+            "[::]:0".parse()?
+        } else {
+            "0.0.0.0:0".parse()?
+        };
+        quinn::Endpoint::client(bind)?
     };
     endpoint.set_default_client_config(client_cfg);
 
-    let addr = tokio::net::lookup_host((node.server.as_str(), node.port))
-        .await?
-        .next()
-        .ok_or_else(|| anyhow::anyhow!("resolve hysteria2 server failed"))?;
     let sni = node.sni.as_deref().unwrap_or(&node.server);
     let conn = endpoint.connect(addr, sni)?.await?;
 

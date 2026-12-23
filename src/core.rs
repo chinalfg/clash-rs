@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 
 use serde_json::{json, Value};
@@ -79,6 +79,8 @@ pub struct Core {
     /// mixed 端口（供 /configs 使用）。
     mixed_port: u16,
     allow_lan: bool,
+    /// 是否启用 IPv6 双栈（/configs 与设置页开关）。
+    ipv6: AtomicBool,
     /// DNS 共享状态（fake-ip 映射还原）。
     pub dns_state: Option<Arc<DnsState>>,
     /// UDP 会话表（SOCKS5 UDP ASSOCIATE / TUN 共用）。
@@ -87,6 +89,7 @@ pub struct Core {
 
 impl Core {
     pub fn new(cfg: Config, dns_state: Option<Arc<DnsState>>) -> Self {
+        let ipv6 = cfg.ipv6;
         let mut proxies: HashMap<String, Proxy> = cfg
             .proxies
             .into_iter()
@@ -124,6 +127,7 @@ impl Core {
             mode: Arc::new(RwLock::new(cfg.mode)),
             mixed_port: cfg.mixed_port,
             allow_lan: cfg.allow_lan,
+            ipv6: AtomicBool::new(ipv6),
             dns_state,
             udp_sessions: Arc::new(UdpSessions::new()),
         }
@@ -188,13 +192,20 @@ impl Core {
             "socks-port": 0,
             "allow-lan": self.allow_lan,
             "log-level": "info",
-            "ipv6": false,
+            "ipv6": self.ipv6.load(Ordering::Relaxed),
             "bind-address": if self.allow_lan { "*" } else { "127.0.0.1" },
             "tun": {"enable": true, "stack": "system"}
         })
     }
 
+    pub fn ipv6_enabled(&self) -> bool {
+        self.ipv6.load(Ordering::Relaxed)
+    }
+
     pub fn apply_config_patch(&self, patch: &Value) {
+        if let Some(ipv6) = patch.get("ipv6").and_then(|v| v.as_bool()) {
+            self.ipv6.store(ipv6, Ordering::Relaxed);
+        }
         if let Some(mode) = patch.get("mode").and_then(|v| v.as_str()) {
             let m = mode.to_ascii_lowercase();
             if ["rule", "global", "direct"].contains(&m.as_str()) {

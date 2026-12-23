@@ -1,6 +1,6 @@
 //! VMess AEAD 出站协议（Xray/v2fly 兼容）。
 //!
-//! 参考 Xray-core `proxy/vmess/aead` 与 v2fly 协议文档。
+//! 参考 Xray-core `proxy/vmess/encoding`、`proxy/vmess/aead` 与 v2fly 协议文档。
 
 use aes::Aes128;
 use aes_gcm::aead::{Aead, KeyInit, Payload};
@@ -13,7 +13,6 @@ use rand::RngCore;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use super::crypto::nonce_increment;
 use super::{connect_server, Target};
 
 type HmacSha256 = Hmac<Sha256>;
@@ -25,9 +24,15 @@ const HEADER_LEN_KEY: &[u8] = b"VMess Header AEAD Key_Length";
 const HEADER_LEN_NONCE: &[u8] = b"VMess Header AEAD Nonce_Length";
 const HEADER_KEY: &[u8] = b"VMess Header AEAD Key";
 const HEADER_NONCE: &[u8] = b"VMess Header AEAD Nonce";
+const RESP_LEN_KEY: &[u8] = b"AEAD Resp Header Len Key";
+const RESP_LEN_IV: &[u8] = b"AEAD Resp Header Len IV";
+const RESP_PAYLOAD_KEY: &[u8] = b"AEAD Resp Header Key";
+const RESP_PAYLOAD_IV: &[u8] = b"AEAD Resp Header IV";
 const CMD_KEY_SALT: &[u8] = b"c48619fe-8f02-49e0-b9e9-edf763e17e21";
 
 const MAX_CHUNK: usize = 0x3FFF;
+/// RequestOptionChunkStream。
+const OPTION_CHUNK_STREAM: u8 = 0x01;
 
 /// VMess 数据体加密方式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,10 +70,13 @@ pub struct VmessConn {
     stream: meta_protocol::BoxStream,
     // 请求方向（客户端 -> 服务器）
     req_key: [u8; 16],
-    req_nonce: [u8; 12],
+    req_iv: [u8; 16],
+    req_count: u16,
     // 响应方向（服务器 -> 客户端）
+    resp_header: u8,
     resp_key: [u8; 16],
-    resp_nonce: [u8; 12],
+    resp_iv: [u8; 16],
+    resp_count: u16,
     security: VmessSecurity,
 }
 
@@ -113,7 +121,7 @@ impl VmessConn {
         header.extend_from_slice(&req_iv); // Body IV
         header.extend_from_slice(&req_key); // Body Key
         header.push(resp_header); // Response Header
-        header.push(0x00); // Option
+        header.push(OPTION_CHUNK_STREAM); // Option: 分块流
         let sec_byte = match node.security {
             VmessSecurity::Aes128Gcm => 0x03,
             VmessSecurity::ChaCha20Poly1305 => 0x04,
@@ -122,7 +130,25 @@ impl VmessConn {
         header.push(sec_byte); // P(高4位=0) | Security(低4位)
         header.push(0x00); // Reserved
         header.push(0x01); // Command = TCP
-        super::write_socks_addr(&mut header, target); // AddrType + Address + Port
+        // VMess 地址格式为 [PORT 2B][ATYP][ADDR]：ATYP 1=IPv4、2=域名、3=IPv6。
+        header.extend_from_slice(&target.port.to_be_bytes());
+        match target.host.parse::<std::net::IpAddr>() {
+            Ok(std::net::IpAddr::V4(v4)) => {
+                header.push(0x01);
+                header.extend_from_slice(&v4.octets());
+            }
+            Ok(std::net::IpAddr::V6(v6)) => {
+                header.push(0x03);
+                header.extend_from_slice(&v6.octets());
+            }
+            Err(_) => {
+                let host = target.host.as_bytes();
+                let len = host.len().min(255);
+                header.push(0x02);
+                header.push(len as u8);
+                header.extend_from_slice(&host[..len]);
+            }
+        }
         let fnv = fnv1a(&header);
         header.extend_from_slice(&fnv.to_be_bytes()); // FNV-1a 校验
 
@@ -149,29 +175,22 @@ impl VmessConn {
         out.extend_from_slice(&conn_nonce);
         out.extend_from_slice(&header_enc);
         stream.write_all(&out).await?;
+        // WebSocket 流的写入会先暂存成帧，必须 flush 才会真正发出。
+        stream.flush().await?;
 
-        // 6. 响应方向密钥。
+        // 6. 响应方向密钥：Key = SHA256(key)[:16]，IV = SHA256(iv)[:16]。
         let resp_key = sha256_trunc(&req_key);
         let resp_iv = sha256_trunc(&req_iv);
-        let mut resp_nonce = [0u8; 12];
-        resp_nonce.copy_from_slice(&resp_iv[..12]);
-
-        let mut req_nonce = [0u8; 12];
-        req_nonce.copy_from_slice(&req_iv[..12]);
-
-        // 7. 读取响应头（1 字节 responseHeader 回显）。
-        let mut resp_header_buf = [0u8; 1];
-        stream.read_exact(&mut resp_header_buf).await?;
-        if resp_header_buf[0] != resp_header {
-            anyhow::bail!("vmess response header mismatch");
-        }
 
         Ok(Self {
             stream,
             req_key,
-            req_nonce,
+            req_iv,
+            req_count: 0,
+            resp_header,
             resp_key,
-            resp_nonce,
+            resp_iv,
+            resp_count: 0,
             security: node.security,
         })
     }
@@ -184,9 +203,12 @@ impl VmessConn {
         let Self {
             stream,
             req_key,
-            mut req_nonce,
+            req_iv,
+            mut req_count,
+            resp_header,
             resp_key,
-            mut resp_nonce,
+            resp_iv,
+            mut resp_count,
             security,
         } = self;
         let (mut client_r, mut client_w) = tokio::io::split(client);
@@ -197,11 +219,20 @@ impl VmessConn {
             loop {
                 let n = client_r.read(&mut buf).await?;
                 if n == 0 {
-                    // 终止信号：空 chunk
-                    write_chunk(security, &req_key, &mut req_nonce, &mut ss_w, &[]).await?;
+                    // 终止信号：空 chunk（仅 16 字节 tag）。
+                    write_chunk(security, &req_key, &req_iv, &mut req_count, &mut ss_w, &[])
+                        .await?;
                     break;
                 }
-                write_chunk(security, &req_key, &mut req_nonce, &mut ss_w, &buf[..n]).await?;
+                write_chunk(
+                    security,
+                    &req_key,
+                    &req_iv,
+                    &mut req_count,
+                    &mut ss_w,
+                    &buf[..n],
+                )
+                .await?;
                 crate::core::TRAFFIC.add_up(n as u64);
             }
             ss_w.shutdown().await?;
@@ -209,14 +240,16 @@ impl VmessConn {
         };
 
         let down = async move {
-            let mut buf = vec![0u8; MAX_CHUNK];
+            // 响应头按需读取：服务端可能在收到首个请求数据后才回写响应头。
+            read_response_header(&mut ss_r, &resp_key, &resp_iv, resp_header).await?;
             loop {
-                let n = read_chunk(security, &resp_key, &mut resp_nonce, &mut ss_r, &mut buf).await?;
-                if n == 0 {
+                let chunk =
+                    read_chunk(security, &resp_key, &resp_iv, &mut resp_count, &mut ss_r).await?;
+                if chunk.is_empty() {
                     break;
                 }
-                client_w.write_all(&buf[..n]).await?;
-                crate::core::TRAFFIC.add_down(n as u64);
+                client_w.write_all(&chunk).await?;
+                crate::core::TRAFFIC.add_down(chunk.len() as u64);
             }
             client_w.shutdown().await?;
             Ok::<_, anyhow::Error>(())
@@ -229,74 +262,133 @@ impl VmessConn {
     }
 }
 
-/// 写一个加密 chunk：`[enc_len(2+tag)][enc_payload(len+tag)]`。
-async fn write_chunk(
-    sec: VmessSecurity,
-    key: &[u8; 16],
-    nonce: &mut [u8; 12],
-    writer: &mut (impl AsyncWriteExt + Unpin),
-    plaintext: &[u8],
+/// 读取并校验 AEAD 响应头（加密长度 + 加密负载）。
+async fn read_response_header(
+    stream: &mut (impl AsyncReadExt + Unpin),
+    resp_key: &[u8; 16],
+    resp_iv: &[u8; 16],
+    expect_header: u8,
 ) -> anyhow::Result<()> {
-    let len = (plaintext.len() as u16).to_be_bytes();
-    let enc_len = body_seal(sec, key, nonce, &len)?;
-    let enc_payload = body_seal(sec, key, nonce, plaintext)?;
-    writer.write_all(&enc_len).await?;
-    writer.write_all(&enc_payload).await?;
+    let mut len_enc = [0u8; 18];
+    stream.read_exact(&mut len_enc).await?;
+    let len_plain = open::<Aes128Gcm>(
+        &kdf16(resp_key, &[RESP_LEN_KEY]),
+        &kdf(resp_iv, &[RESP_LEN_IV])[..12],
+        &len_enc,
+    )
+    .map_err(|_| anyhow::anyhow!("vmess response header length decrypt failed"))?;
+    if len_plain.len() < 2 {
+        anyhow::bail!("vmess response header length invalid");
+    }
+    let header_len = u16::from_be_bytes([len_plain[0], len_plain[1]]) as usize;
+    if !(4..=4096).contains(&header_len) {
+        anyhow::bail!("vmess response header length out of range: {header_len}");
+    }
+    let mut header_enc = vec![0u8; header_len + 16];
+    stream.read_exact(&mut header_enc).await?;
+    let header_plain = open::<Aes128Gcm>(
+        &kdf16(resp_key, &[RESP_PAYLOAD_KEY]),
+        &kdf(resp_iv, &[RESP_PAYLOAD_IV])[..12],
+        &header_enc,
+    )
+    .map_err(|_| anyhow::anyhow!("vmess response header decrypt failed"))?;
+    if header_plain.len() < 4 || header_plain[0] != expect_header {
+        anyhow::bail!("vmess response header mismatch");
+    }
     Ok(())
 }
 
-/// 读一个加密 chunk，返回明文长度（0 表示对端关闭/终止信号）。
+/// 写一个加密 chunk：`[总长度 2B 明文 BE][密文 + tag]`。
+async fn write_chunk(
+    sec: VmessSecurity,
+    key: &[u8; 16],
+    iv: &[u8; 16],
+    count: &mut u16,
+    writer: &mut (impl AsyncWriteExt + Unpin),
+    plaintext: &[u8],
+) -> anyhow::Result<()> {
+    let tag = if sec == VmessSecurity::None { 0 } else { 16 };
+    let sealed = body_seal(sec, key, iv, count, plaintext)?;
+    let total = plaintext.len() + tag;
+    writer.write_all(&(total as u16).to_be_bytes()).await?;
+    writer.write_all(&sealed).await?;
+    writer.flush().await?;
+    Ok(())
+}
+
+/// 读一个加密 chunk；返回空 Vec 表示终止块。
 async fn read_chunk(
     sec: VmessSecurity,
     key: &[u8; 16],
-    nonce: &mut [u8; 12],
+    iv: &[u8; 16],
+    count: &mut u16,
     reader: &mut (impl AsyncReadExt + Unpin),
-    out: &mut [u8],
-) -> anyhow::Result<usize> {
+) -> anyhow::Result<Vec<u8>> {
     let tag = if sec == VmessSecurity::None { 0 } else { 16 };
-    let mut len_cipher = vec![0u8; 2 + tag];
-    reader.read_exact(&mut len_cipher).await?;
-    let len_plain = if sec == VmessSecurity::None {
-        len_cipher
-    } else {
-        body_open(sec, key, nonce, &len_cipher)?
-    };
-    let payload_len = u16::from_be_bytes([len_plain[0], len_plain[1]]) as usize;
-    if payload_len == 0 {
-        return Ok(0);
+    let mut len_buf = [0u8; 2];
+    reader.read_exact(&mut len_buf).await?;
+    let payload_len = u16::from_be_bytes(len_buf) as usize;
+    if payload_len == tag {
+        return Ok(Vec::new());
     }
-    let mut payload_cipher = vec![0u8; payload_len + tag];
-    reader.read_exact(&mut payload_cipher).await?;
-    let payload_plain = if sec == VmessSecurity::None {
-        payload_cipher
-    } else {
-        body_open(sec, key, nonce, &payload_cipher)?
-    };
-    out[..payload_len].copy_from_slice(&payload_plain);
-    Ok(payload_len)
+    if payload_len < tag {
+        anyhow::bail!("invalid vmess chunk length: {payload_len}");
+    }
+    let mut cipher = vec![0u8; payload_len];
+    reader.read_exact(&mut cipher).await?;
+    if sec == VmessSecurity::None {
+        return Ok(cipher);
+    }
+    let nonce = chunk_nonce(iv, *count);
+    *count = count.wrapping_add(1);
+    match sec {
+        VmessSecurity::Aes128Gcm => open::<Aes128Gcm>(key, &nonce, &cipher),
+        VmessSecurity::ChaCha20Poly1305 => {
+            let k = chacha_key(key);
+            open::<ChaCha20Poly1305>(&k, &nonce, &cipher)
+        }
+        VmessSecurity::None => unreachable!(),
+    }
 }
 
-fn body_seal(sec: VmessSecurity, key: &[u8; 16], nonce: &mut [u8; 12], plaintext: &[u8]) -> anyhow::Result<Vec<u8>> {
-    let result = match sec {
-        VmessSecurity::Aes128Gcm => seal::<Aes128Gcm>(key, nonce, plaintext),
-        VmessSecurity::ChaCha20Poly1305 => seal::<ChaCha20Poly1305>(key, nonce, plaintext),
-        VmessSecurity::None => plaintext.to_vec(),
-    };
-    if sec != VmessSecurity::None {
-        nonce_increment(nonce);
-    }
-    Ok(result)
+/// 与 Xray `GenerateChunkNonce` 一致：前 2 字节写入大端计数器，其余取 IV[2..12]。
+fn chunk_nonce(iv: &[u8; 16], count: u16) -> [u8; 12] {
+    let mut nonce = [0u8; 12];
+    nonce[0..2].copy_from_slice(&count.to_be_bytes());
+    nonce[2..12].copy_from_slice(&iv[2..12]);
+    nonce
 }
 
-fn body_open(sec: VmessSecurity, key: &[u8; 16], nonce: &mut [u8; 12], ciphertext: &[u8]) -> anyhow::Result<Vec<u8>> {
-    let result = match sec {
-        VmessSecurity::Aes128Gcm => open::<Aes128Gcm>(key, nonce, ciphertext)?,
-        VmessSecurity::ChaCha20Poly1305 => open::<ChaCha20Poly1305>(key, nonce, ciphertext)?,
-        VmessSecurity::None => ciphertext.to_vec(),
-    };
-    if sec != VmessSecurity::None {
-        nonce_increment(nonce);
+/// ChaCha20-Poly1305 的 32 字节密钥：MD5(key) || MD5(MD5(key))。
+fn chacha_key(key: &[u8; 16]) -> [u8; 32] {
+    let first = Md5::digest(key);
+    let second = Md5::digest(first);
+    let mut out = [0u8; 32];
+    out[..16].copy_from_slice(&first);
+    out[16..].copy_from_slice(&second);
+    out
+}
+
+fn body_seal(
+    sec: VmessSecurity,
+    key: &[u8; 16],
+    iv: &[u8; 16],
+    count: &mut u16,
+    plaintext: &[u8],
+) -> anyhow::Result<Vec<u8>> {
+    if sec == VmessSecurity::None {
+        return Ok(plaintext.to_vec());
     }
+    let nonce = chunk_nonce(iv, *count);
+    *count = count.wrapping_add(1);
+    let result = match sec {
+        VmessSecurity::Aes128Gcm => seal::<Aes128Gcm>(key, &nonce, plaintext),
+        VmessSecurity::ChaCha20Poly1305 => {
+            let k = chacha_key(key);
+            seal::<ChaCha20Poly1305>(&k, &nonce, plaintext)
+        }
+        VmessSecurity::None => unreachable!(),
+    };
     Ok(result)
 }
 
@@ -395,7 +487,6 @@ fn aead_seal(key: &[u8; 16], nonce: &[u8], plaintext: &[u8], aad: &[u8]) -> anyh
         .map_err(|_| anyhow::anyhow!("aead seal"))
 }
 
-// AAD 场景只用于头部，用 aes-gcm 的 Payload 接口；body 场景 AAD 为空，走 seal/open。
 fn seal<C: Aead + KeyInit>(key: &[u8], nonce: &[u8], plaintext: &[u8]) -> Vec<u8> {
     let cipher = C::new_from_slice(key).expect("aead key");
     cipher.encrypt(nonce.into(), plaintext).expect("aead encrypt")
@@ -456,5 +547,26 @@ mod tests {
             hex(&kdf(key, &[HEADER_NONCE, b"authiddata", b"nonce123"])),
             "d67b83746bc29ef006274488da5f0b4fbd0fa36c036493f17a39865d255c725a"
         );
+    }
+
+    #[test]
+    fn chunk_nonce_matches_xray() {
+        let iv = [0x11u8; 16];
+        let n0 = chunk_nonce(&iv, 0);
+        assert_eq!(&n0[..2], &[0, 0]);
+        assert_eq!(&n0[2..], &iv[2..12]);
+        let n258 = chunk_nonce(&iv, 258);
+        assert_eq!(&n258[..2], &[1, 2]);
+        assert_eq!(&n258[2..], &iv[2..12]);
+    }
+
+    #[test]
+    fn chacha_key_matches_xray() {
+        let key = *b"0123456789abcdef";
+        let k = chacha_key(&key);
+        let first = Md5::digest(key);
+        let second = Md5::digest(first);
+        assert_eq!(&k[..16], first.as_slice());
+        assert_eq!(&k[16..], second.as_slice());
     }
 }

@@ -27,7 +27,7 @@ use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
 use smoltcp::phy::{Checksum, Device, DeviceCapabilities, Medium, RxToken, TxToken};
 use smoltcp::socket::tcp::{self, Socket as TcpSocket, State};
 use smoltcp::time::Instant as SmolInstant;
-use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, IpListenEndpoint, Ipv4Address};
+use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, IpListenEndpoint, Ipv4Address, Ipv6Address};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 
@@ -101,6 +101,7 @@ impl Device for TunDevice {
         caps.checksum.tcp = Checksum::Both;
         caps.checksum.udp = Checksum::Both;
         caps.checksum.icmpv4 = Checksum::Both;
+        caps.checksum.icmpv6 = Checksum::Both;
         caps
     }
 }
@@ -182,6 +183,11 @@ impl TcpStack {
                 IpAddress::Ipv4(Ipv4Address::new(10, 0, 0, 1)),
                 32,
             ));
+            // 与 Android VpnService 的 IPv6 地址保持一致，支撑双栈 TUN。
+            let _ = addrs.push(IpCidr::new(
+                IpAddress::Ipv6(Ipv6Address::new(0xfdfe, 0xdcba, 0x9876, 0, 0, 0, 0, 1)),
+                126,
+            ));
         });
 
         let mut sockets = SocketSet::new(Vec::with_capacity(MAX_SOCKETS));
@@ -205,16 +211,15 @@ impl TcpStack {
         }
     }
 
-    /// 分析一个 IPv4 包，若是 TCP 则分配 socket 并入队；返回是否为 TCP 包。
+    /// 分析一个 IPv4/IPv6 包，若是 TCP 则分配 socket 并入队；返回是否为 TCP 包。
     pub fn feed_packet(&mut self, raw: &[u8]) -> bool {
         let Some((src, sport, dst, dport, syn)) = parse_tcp_packet(raw) else {
             return false;
         };
         if syn {
             // SYN 重传：已有相同四元组的连接，不再分配新 socket。
-            let exists = self.slots.iter().any(|s| {
-                s.tuple == Some((IpAddr::V4(src), sport, IpAddr::V4(dst), dport))
-            });
+            let tuple = Some((src, sport, dst, dport));
+            let exists = self.slots.iter().any(|s| s.tuple == tuple);
             if !exists {
                 self.allocate(src, sport, dst, dport);
             }
@@ -223,7 +228,7 @@ impl TcpStack {
         true
     }
 
-    fn allocate(&mut self, src: Ipv4Addr, sport: u16, dst: Ipv4Addr, dport: u16) {
+    fn allocate(&mut self, src: IpAddr, sport: u16, dst: IpAddr, dport: u16) {
         let Some(idx) = self.slots.iter().position(|s| s.tuple.is_none()) else {
             tracing::warn!("TUN TCP socket pool exhausted");
             return;
@@ -243,7 +248,7 @@ impl TcpStack {
             return;
         }
         let slot = &mut self.slots[idx];
-        slot.tuple = Some((IpAddr::V4(src), sport, IpAddr::V4(dst), dport));
+        slot.tuple = Some((src, sport, dst, dport));
         slot.created_ms = now_ms();
     }
 
@@ -372,22 +377,48 @@ impl TcpStack {
     }
 }
 
-/// 解析 IPv4 TCP 包，返回 `(src, sport, dst, dport, is_syn)`。
-fn parse_tcp_packet(raw: &[u8]) -> Option<(Ipv4Addr, u16, Ipv4Addr, u16, bool)> {
-    if raw.len() < 40 || (raw[0] >> 4) != 4 || raw[9] != 6 {
+/// 解析 IPv4 / IPv6 TCP 包，返回 `(src, sport, dst, dport, is_syn)`。
+fn parse_tcp_packet(raw: &[u8]) -> Option<(IpAddr, u16, IpAddr, u16, bool)> {
+    if raw.len() < 40 {
         return None;
     }
-    let ihl = (raw[0] & 0x0F) as usize * 4;
-    if ihl < 20 || raw.len() < ihl + 20 {
-        return None;
-    }
-    let total = u16::from_be_bytes([raw[2], raw[3]]) as usize;
-    if total > 0 && raw.len() < total {
-        return None;
-    }
-    let src = Ipv4Addr::new(raw[12], raw[13], raw[14], raw[15]);
-    let dst = Ipv4Addr::new(raw[16], raw[17], raw[18], raw[19]);
-    let tcp = &raw[ihl..];
+    let (src, dst, tcp) = match raw[0] >> 4 {
+        4 => {
+            if raw[9] != 6 {
+                return None;
+            }
+            let ihl = (raw[0] & 0x0F) as usize * 4;
+            if ihl < 20 || raw.len() < ihl + 20 {
+                return None;
+            }
+            let total = u16::from_be_bytes([raw[2], raw[3]]) as usize;
+            if total > 0 && raw.len() < total {
+                return None;
+            }
+            (
+                IpAddr::V4(Ipv4Addr::new(raw[12], raw[13], raw[14], raw[15])),
+                IpAddr::V4(Ipv4Addr::new(raw[16], raw[17], raw[18], raw[19])),
+                &raw[ihl..],
+            )
+        }
+        6 => {
+            // IPv6 固定头 40 字节；只处理 next header 直接是 TCP（6）的包。
+            if raw[6] != 6 {
+                return None;
+            }
+            let payload_len = u16::from_be_bytes([raw[4], raw[5]]) as usize;
+            let end = 40 + payload_len;
+            if payload_len < 20 || raw.len() < end {
+                return None;
+            }
+            let mut sb = [0u8; 16];
+            let mut db = [0u8; 16];
+            sb.copy_from_slice(&raw[8..24]);
+            db.copy_from_slice(&raw[24..40]);
+            (IpAddr::V6(sb.into()), IpAddr::V6(db.into()), &raw[40..end])
+        }
+        _ => return None,
+    };
     let sport = u16::from_be_bytes([tcp[0], tcp[1]]);
     let dport = u16::from_be_bytes([tcp[2], tcp[3]]);
     let flags = tcp[13];
@@ -461,6 +492,7 @@ async fn bridge(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::Ipv6Addr;
 
     #[test]
     fn parse_syn_packet() {
@@ -475,8 +507,26 @@ mod tests {
         pkt[22..24].copy_from_slice(&443u16.to_be_bytes());
         pkt[32..34].copy_from_slice(&[0x50, 0x02]); // data offset 5, SYN
         let (src, sport, dst, dport, syn) = parse_tcp_packet(&pkt).unwrap();
-        assert_eq!(src, Ipv4Addr::new(10, 0, 0, 2));
-        assert_eq!(dst, Ipv4Addr::new(93, 184, 216, 34));
+        assert_eq!(src, IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)));
+        assert_eq!(dst, IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)));
+        assert_eq!((sport, dport), (54321, 443));
+        assert!(syn);
+    }
+
+    #[test]
+    fn parse_ipv6_syn_packet() {
+        let mut pkt = vec![0u8; 60];
+        pkt[0] = 0x60;
+        pkt[4..6].copy_from_slice(&20u16.to_be_bytes());
+        pkt[6] = 6; // TCP
+        pkt[8..24].copy_from_slice(&Ipv6Addr::new(0xfdfe, 0xdcba, 0x9876, 0, 0, 0, 0, 1).octets());
+        pkt[24..40].copy_from_slice(&Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111).octets());
+        pkt[40..42].copy_from_slice(&54321u16.to_be_bytes());
+        pkt[42..44].copy_from_slice(&443u16.to_be_bytes());
+        pkt[52..54].copy_from_slice(&[0x50, 0x02]); // data offset 5, SYN
+        let (src, sport, dst, dport, syn) = parse_tcp_packet(&pkt).unwrap();
+        assert_eq!(src, IpAddr::V6(Ipv6Addr::new(0xfdfe, 0xdcba, 0x9876, 0, 0, 0, 0, 1)));
+        assert_eq!(dst, IpAddr::V6(Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111)));
         assert_eq!((sport, dport), (54321, 443));
         assert!(syn);
     }

@@ -164,6 +164,8 @@ async fn connect_vless_meta(proxy: &Proxy, target: &Target) -> anyhow::Result<me
         alpn,
         client_fingerprint,
         reality_opts,
+        network,
+        ws_opts,
     } = proxy
     else {
         anyhow::bail!("expected VLESS proxy");
@@ -204,6 +206,15 @@ async fn connect_vless_meta(proxy: &Proxy, target: &Target) -> anyhow::Result<me
             ro.short_id.clone().unwrap_or_default().into(),
         );
         doc.insert("reality-opts".into(), serde_yaml::Value::Mapping(r));
+    }
+    if let Some(n) = network {
+        doc.insert("network".into(), n.clone().into());
+    }
+    if let Some(w) = ws_opts {
+        doc.insert(
+            "ws-opts".into(),
+            serde_yaml::to_value(w.to_meta()).unwrap_or(serde_yaml::Value::Null),
+        );
     }
     let mp: meta_config::Proxy = serde_yaml::from_value(serde_yaml::Value::Mapping(doc))?;
     let mt = meta_protocol::Target::new(target.host.clone(), target.port)?;

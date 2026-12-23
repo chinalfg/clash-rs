@@ -1,13 +1,15 @@
 //! 内置 DNS 服务器：支持 fake-ip 与上游转发，为 VPN/TUN 场景提供域名还原能力。
 
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::Deserialize;
 use tokio::net::UdpSocket;
+
+use crate::net::bind_udp_for;
 
 /// DNS 配置（`dns:` 段）。
 #[derive(Debug, Clone, Deserialize)]
@@ -28,6 +30,9 @@ pub struct DnsConfig {
     /// fake-ip 网段起始（默认 198.18.0.1）。
     #[serde(alias = "fake-ip-range")]
     pub fake_ip_range: String,
+    /// IPv6 fake-ip 网段（默认 fc00::1/18），供 AAAA 查询分配。
+    #[serde(alias = "fake-ip-range6")]
+    pub fake_ip_range6: String,
     /// 不分配 fake-ip 的域名后缀（如国内域名直连解析）。
     #[serde(alias = "fake-ip-filter")]
     pub fake_ip_filter: Vec<String>,
@@ -43,6 +48,7 @@ impl Default for DnsConfig {
             nameserver: vec!["223.5.5.5:53".to_string(), "119.29.29.29:53".to_string()],
             fallback: vec!["8.8.8.8:53".to_string(), "1.1.1.1:53".to_string()],
             fake_ip_range: "198.18.0.1/16".to_string(),
+            fake_ip_range6: "fc00::1/18".to_string(),
             fake_ip_filter: Vec::new(),
         }
     }
@@ -50,23 +56,55 @@ impl Default for DnsConfig {
 
 /// fake-ip 映射状态，供路由与 TUN 还原使用。
 pub struct DnsState {
+    cfg: DnsConfig,
     next_ip: AtomicU32,
     ip_to_domain: Mutex<HashMap<Ipv4Addr, String>>,
     domain_to_ip: Mutex<HashMap<String, Ipv4Addr>>,
     base: u32,
     mask: u32,
+    /// IPv6 fake-ip 分配游标与映射（AAAA 查询）。
+    v6_next: Mutex<u128>,
+    v6_ip_to_domain: Mutex<HashMap<Ipv6Addr, String>>,
+    v6_domain_to_ip: Mutex<HashMap<String, Ipv6Addr>>,
 }
 
 impl DnsState {
-    fn new(range: &str) -> Self {
-        let (base, mask) = parse_range(range).unwrap_or((0xC6120001, 0xFFFF0000));
+    fn new(cfg: &DnsConfig) -> Self {
+        let (base, mask) = parse_range(&cfg.fake_ip_range).unwrap_or((0xC6120001, 0xFFFF0000));
+        let (v6_base, _) = parse_range6(&cfg.fake_ip_range6).unwrap_or((u128::from(Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 1)), u128::MAX << 110));
         Self {
+            cfg: cfg.clone(),
             next_ip: AtomicU32::new(base),
             ip_to_domain: Mutex::new(HashMap::new()),
             domain_to_ip: Mutex::new(HashMap::new()),
             base,
             mask,
+            v6_next: Mutex::new(v6_base),
+            v6_ip_to_domain: Mutex::new(HashMap::new()),
+            v6_domain_to_ip: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// 处理一个 DNS 查询报文（TUN DNS 劫持与内置监听共用）。
+    pub async fn handle(&self, query: &[u8]) -> Option<Vec<u8>> {
+        handle_query(query, &self.cfg, self).await.ok()
+    }
+
+    /// 为域名分配（或复用）一个 IPv6 fake-ip。
+    pub fn allocate_v6(&self, domain: &str) -> Ipv6Addr {
+        let key = domain.to_ascii_lowercase();
+        if let Some(ip) = self.v6_domain_to_ip.lock().unwrap().get(&key) {
+            return *ip;
+        }
+        let ip = {
+            let mut next = self.v6_next.lock().unwrap();
+            let ip = Ipv6Addr::from(*next);
+            *next = next.wrapping_add(1);
+            ip
+        };
+        self.v6_ip_to_domain.lock().unwrap().insert(ip, key.clone());
+        self.v6_domain_to_ip.lock().unwrap().insert(key, ip);
+        ip
     }
 
     /// 为域名分配（或复用）一个 fake-ip。
@@ -91,7 +129,7 @@ impl DnsState {
     pub fn resolve_fake(&self, ip: IpAddr) -> Option<String> {
         match ip {
             IpAddr::V4(v4) => self.ip_to_domain.lock().unwrap().get(&v4).cloned(),
-            IpAddr::V6(_) => None,
+            IpAddr::V6(v6) => self.v6_ip_to_domain.lock().unwrap().get(&v6).cloned(),
         }
     }
 
@@ -99,9 +137,28 @@ impl DnsState {
     pub fn is_fake(&self, ip: IpAddr) -> bool {
         match ip {
             IpAddr::V4(v4) => (u32::from(v4) & self.mask) == (self.base & self.mask),
-            IpAddr::V6(_) => false,
+            IpAddr::V6(v6) => {
+                let (base6, mask6) = parse_range6(&self.cfg.fake_ip_range6)
+                    .unwrap_or((u128::from(Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 1)), u128::MAX << 110));
+                (u128::from(v6) & mask6) == (base6 & mask6)
+            }
         }
     }
+}
+
+fn parse_range6(s: &str) -> Option<(u128, u128)> {
+    let (ip_str, prefix) = s.split_once('/')?;
+    let ip: Ipv6Addr = ip_str.parse().ok()?;
+    let prefix: u32 = prefix.parse().ok()?;
+    if prefix > 128 {
+        return None;
+    }
+    let mask = if prefix == 0 {
+        0
+    } else {
+        u128::MAX << (128 - prefix)
+    };
+    Some((u128::from(ip), mask))
 }
 
 fn parse_range(s: &str) -> Option<(u32, u32)> {
@@ -133,7 +190,7 @@ pub async fn start(
     mut cfg: DnsConfig,
 ) -> anyhow::Result<(Arc<DnsState>, tokio::task::JoinHandle<()>)> {
     cfg.normalize();
-    let state = Arc::new(DnsState::new(&cfg.fake_ip_range));
+    let state = Arc::new(DnsState::new(&cfg));
     let sock = Arc::new(UdpSocket::bind(&cfg.listen).await?);
     tracing::info!("DNS server listening on {} (fake_ip={})", cfg.listen, cfg.fake_ip);
 
@@ -185,11 +242,30 @@ async fn handle_query(
     let qclass = u16::from_be_bytes([query[off + 2], query[off + 3]]);
     let question_end = off + 4;
 
-    // fake-ip 模式：对 A 查询且未被 filter 排除的域名直接分配假 IP。
-    if cfg.fake_ip && qtype == 1 && !is_filtered(&qname, &cfg.fake_ip_filter) {
-        let ip = state.allocate(&qname);
-        tracing::debug!("dns fake-ip {qname} -> {ip}");
-        return Ok(build_response(txid, &query[12..question_end], qtype, qclass, Some(IpAddr::V4(ip))));
+    // fake-ip 模式：对未被 filter 排除的域名直接分配假 IP（A → IPv4，AAAA → IPv6）。
+    if cfg.fake_ip && !is_filtered(&qname, &cfg.fake_ip_filter) {
+        if qtype == 1 {
+            let ip = state.allocate(&qname);
+            tracing::debug!("dns fake-ip {qname} -> {ip}");
+            return Ok(build_response(
+                txid,
+                &query[12..question_end],
+                qtype,
+                qclass,
+                Some(IpAddr::V4(ip)),
+            ));
+        }
+        if qtype == 28 {
+            let ip = state.allocate_v6(&qname);
+            tracing::debug!("dns fake-ip6 {qname} -> {ip}");
+            return Ok(build_response(
+                txid,
+                &query[12..question_end],
+                qtype,
+                qclass,
+                Some(IpAddr::V6(ip)),
+            ));
+        }
     }
 
     // 转发到上游 DNS，解析应答中的 A/AAAA 记录。
@@ -208,7 +284,6 @@ async fn handle_query(
 }
 
 async fn query_upstream(query: &[u8], servers: &[String]) -> Option<Vec<u8>> {
-    let send = UdpSocket::bind("0.0.0.0:0").await.ok()?;
     let txid = u16::from_be_bytes([query[0], query[1]]).wrapping_add(1);
     let mut out = query.to_vec();
     out[0..2].copy_from_slice(&txid.to_be_bytes());
@@ -216,6 +291,11 @@ async fn query_upstream(query: &[u8], servers: &[String]) -> Option<Vec<u8>> {
         let addr = match resolve_server(s).await {
             Some(a) => a,
             None => continue,
+        };
+        // 按上游地址族绑定 UDP socket，IPv6 DNS 服务器也能用。
+        let send = match bind_udp_for(addr).await {
+            Ok(s) => s,
+            Err(_) => continue,
         };
         let mut buf = vec![0u8; 4096];
         if send.send_to(&out, addr).await.is_err() {
@@ -364,7 +444,8 @@ mod tests {
 
     #[test]
     fn fake_ip_allocation() {
-        let state = DnsState::new("198.18.0.1/16");
+        let cfg = DnsConfig::default();
+        let state = DnsState::new(&cfg);
         let ip1 = state.allocate("example.com");
         let ip2 = state.allocate("example.com");
         let ip3 = state.allocate("other.com");
@@ -373,6 +454,16 @@ mod tests {
         assert_eq!(state.resolve_fake(IpAddr::V4(ip1)).as_deref(), Some("example.com"));
         assert!(state.is_fake(IpAddr::V4(ip3)));
         assert!(!state.is_fake(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))));
+
+        // IPv6 fake-ip
+        let v6a = state.allocate_v6("example.com");
+        let v6b = state.allocate_v6("example.com");
+        let v6c = state.allocate_v6("other.com");
+        assert_eq!(v6a, v6b);
+        assert_ne!(v6a, v6c);
+        assert_eq!(state.resolve_fake(IpAddr::V6(v6a)).as_deref(), Some("example.com"));
+        assert!(state.is_fake(IpAddr::V6(v6c)));
+        assert!(!state.is_fake(IpAddr::V6(Ipv6Addr::new(0x2001, 0x4860, 0, 0, 0, 0, 0, 0x8888))));
     }
 
     #[test]
@@ -388,6 +479,42 @@ mod tests {
         let mut redir: DnsConfig = serde_yaml::from_str("enhanced-mode: redir-host\n").unwrap();
         redir.normalize();
         assert!(!redir.fake_ip);
+    }
+
+    #[tokio::test]
+    async fn fake_ip_answers_a_and_aaaa() {
+        let cfg = DnsConfig {
+            fake_ip: true,
+            ..Default::default()
+        };
+        let state = DnsState::new(&cfg);
+        // 构造 example.com 的 A / AAAA 查询
+        let mut q = Vec::new();
+        q.extend_from_slice(&[0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0]);
+        for label in ["example", "com"] {
+            q.push(label.len() as u8);
+            q.extend_from_slice(label.as_bytes());
+        }
+        q.push(0);
+        let mut a = q.clone();
+        a.extend_from_slice(&1u16.to_be_bytes());
+        a.extend_from_slice(&1u16.to_be_bytes());
+        let resp = state.handle(&a).await.unwrap();
+        assert_eq!(u16::from_be_bytes([resp[6], resp[7]]), 1); // ANCOUNT
+        assert_eq!(&resp[resp.len() - 4..], &state.allocate("example.com").octets());
+
+        let mut aaaa = q;
+        aaaa.extend_from_slice(&28u16.to_be_bytes());
+        aaaa.extend_from_slice(&1u16.to_be_bytes());
+        let resp6 = state.handle(&aaaa).await.unwrap();
+        assert_eq!(u16::from_be_bytes([resp6[6], resp6[7]]), 1);
+        assert_eq!(
+            u16::from_be_bytes([resp6[resp6.len() - 26], resp6[resp6.len() - 25]]),
+            28
+        );
+        let mut got = [0u8; 16];
+        got.copy_from_slice(&resp6[resp6.len() - 16..]);
+        assert_eq!(Ipv6Addr::from(got), state.allocate_v6("example.com"));
     }
 
     #[test]

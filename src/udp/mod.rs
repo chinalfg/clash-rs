@@ -85,7 +85,7 @@ impl UdpSessions {
             Proxy::Direct { .. } | Proxy::Dns { .. } => {
                 let ip = resolve_host(&target.host).await?;
                 let dest = SocketAddr::new(ip, target.port);
-                let upstream = Arc::new(UdpSocket::bind("0.0.0.0:0").await?);
+                let upstream = Arc::new(crate::net::bind_udp_for(dest).await?);
                 let up = upstream.clone();
                 let t = target.clone();
                 tokio::spawn(async move {
@@ -117,7 +117,7 @@ impl UdpSessions {
                     );
                     let ip = resolve_host(&target.host).await?;
                     let dest = SocketAddr::new(ip, target.port);
-                    let upstream = Arc::new(UdpSocket::bind("0.0.0.0:0").await?);
+                    let upstream = Arc::new(crate::net::bind_udp_for(dest).await?);
                     let up = upstream.clone();
                     let t = target.clone();
                     tokio::spawn(async move {

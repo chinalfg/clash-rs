@@ -8,7 +8,7 @@ use std::sync::Arc;
 use rand::RngCore;
 use shadowsocks_crypto::v2::udp::UdpCipher as Ss2022UdpCipher;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpStream, UdpSocket};
+use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 
 use crate::config::{resolve_host, Proxy};
@@ -81,7 +81,7 @@ pub async fn spawn_proxy_session(
         } => {
             let (_ctrl, assoc_addr) =
                 socks5_associate(&server, port, username.as_deref(), password.as_deref()).await?;
-            let udp = Arc::new(UdpSocket::bind("0.0.0.0:0").await?);
+            let udp = Arc::new(crate::net::bind_udp_for(assoc_addr).await?);
             let recv_udp = udp.clone();
             let t = target.clone();
             tokio::spawn(async move {
@@ -121,7 +121,9 @@ pub async fn spawn_proxy_session(
             if let Some(method) = Ss2022Method::from_name(&cipher) {
                 let master_key = decode_master_key(&password, method.salt_len)?;
                 let server_ip = resolve_host(&server).await?;
-                let udp = Arc::new(UdpSocket::bind("0.0.0.0:0").await?);
+                let udp = Arc::new(
+                    crate::net::bind_udp_for(SocketAddr::new(server_ip, port)).await?,
+                );
                 let recv_udp = udp.clone();
                 let t = target.clone();
                 let mk = master_key.clone();
@@ -172,7 +174,9 @@ pub async fn spawn_proxy_session(
                 let kind = CipherKind::from_name(&cipher)
                     .ok_or_else(|| anyhow::anyhow!("unsupported ss cipher: {cipher}"))?;
                 let server_ip = resolve_host(&server).await?;
-                let udp = Arc::new(UdpSocket::bind("0.0.0.0:0").await?);
+                let udp = Arc::new(
+                    crate::net::bind_udp_for(SocketAddr::new(server_ip, port)).await?,
+                );
                 let recv_udp = udp.clone();
                 let t = target.clone();
                 let master_key = evp_bytes_to_key(password.as_bytes(), kind.key_len());

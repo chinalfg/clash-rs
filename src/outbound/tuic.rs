@@ -192,13 +192,17 @@ pub async fn connect(node: &TuicNode, target: &Target) -> anyhow::Result<TuicStr
 
     let quic_crypto = quinn::crypto::rustls::QuicClientConfig::try_from(rustls_cfg)?;
     let client_cfg = quinn::ClientConfig::new(Arc::new(quic_crypto));
-    let mut endpoint = quinn::Endpoint::client("0.0.0.0:0".parse()?)?;
-    endpoint.set_default_client_config(client_cfg);
-
     let addr = tokio::net::lookup_host((node.server.as_str(), node.port))
         .await?
         .next()
         .ok_or_else(|| anyhow::anyhow!("resolve tuic server failed"))?;
+    let bind: std::net::SocketAddr = if addr.is_ipv6() {
+        "[::]:0".parse()?
+    } else {
+        "0.0.0.0:0".parse()?
+    };
+    let mut endpoint = quinn::Endpoint::client(bind)?;
+    endpoint.set_default_client_config(client_cfg);
     let sni = node.sni.as_deref().unwrap_or(&node.server);
     let conn = endpoint.connect(addr, sni)?.await?;
 

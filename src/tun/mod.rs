@@ -4,7 +4,7 @@ pub mod tcp;
 
 use std::fs::File;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::sync::Arc;
 use std::time::Duration;
@@ -137,6 +137,55 @@ pub fn build_ipv4_udp(src: Ipv4Addr, sport: u16, dst: Ipv4Addr, dport: u16, data
     pkt
 }
 
+/// 构造 IPv6 + UDP 响应包（写回 TUN）。IPv6 校验和不可为 0，必须计算。
+pub fn build_ipv6_udp(
+    src: Ipv6Addr,
+    sport: u16,
+    dst: Ipv6Addr,
+    dport: u16,
+    data: &[u8],
+) -> Vec<u8> {
+    let udp_len = 8 + data.len();
+    let total_len = 40 + udp_len;
+    let mut pkt = vec![0u8; total_len];
+
+    // IPv6 固定头
+    pkt[0] = 0x60;
+    pkt[4..6].copy_from_slice(&(udp_len as u16).to_be_bytes());
+    pkt[6] = 17; // UDP
+    pkt[7] = 64; // hop limit
+    pkt[8..24].copy_from_slice(&src.octets());
+    pkt[24..40].copy_from_slice(&dst.octets());
+
+    // UDP 头
+    let off = 40;
+    pkt[off..off + 2].copy_from_slice(&sport.to_be_bytes());
+    pkt[off + 2..off + 4].copy_from_slice(&dport.to_be_bytes());
+    pkt[off + 4..off + 6].copy_from_slice(&(udp_len as u16).to_be_bytes());
+    pkt[off + 8..].copy_from_slice(data);
+
+    // IPv6 伪首部：src(16) + dst(16) + UDP 长度(4) + 保留(3) + next header(1)
+    let mut pseudo = Vec::with_capacity(40 + udp_len);
+    pseudo.extend_from_slice(&src.octets());
+    pseudo.extend_from_slice(&dst.octets());
+    pseudo.extend_from_slice(&(udp_len as u32).to_be_bytes());
+    pseudo.extend_from_slice(&[0, 0, 0, 17]);
+    pseudo.extend_from_slice(&pkt[off..]);
+    let uc = checksum(&pseudo);
+    pkt[off + 6..off + 8].copy_from_slice(&(if uc == 0 { 0xFFFF } else { uc }).to_be_bytes());
+    pkt
+}
+
+/// 往 TUN 写入单个包（忽略 EAGAIN，UDP 场景下由上层重试/重发）。
+async fn write_tun_packet(writer: &Arc<AsyncFd<File>>, pkt: Vec<u8>) {
+    if let Ok(mut guard) = writer.writable().await {
+        let _ = guard.try_io(|inner| {
+            use std::io::Write;
+            inner.get_ref().write_all(&pkt)
+        });
+    }
+}
+
 /// 接管 Android VpnService 传入的 fd，启动 TUN 读写循环。
 pub fn attach(
     fd: RawFd,
@@ -260,6 +309,26 @@ async fn handle_packet(
         return;
     };
 
+    // DNS 劫持：TUN 内任何发往 :53 的请求都交给内置 DNS（fake-ip / 上游转发），
+    // 否则 172.19.0.2 / fdfe:dcba:9876::2 这类虚拟 DNS 地址会被当成普通目标直连而失败。
+    if dport == 53 {
+        if let Some(state) = core.dns_state.as_ref() {
+            if let Some(resp) = state.handle(data).await {
+                let out = match (pkt.src, pkt.dst) {
+                    (IpAddr::V4(src), IpAddr::V4(dst)) => {
+                        build_ipv4_udp(dst, dport, src, sport, &resp)
+                    }
+                    (IpAddr::V6(src), IpAddr::V6(dst)) => {
+                        build_ipv6_udp(dst, dport, src, sport, &resp)
+                    }
+                    _ => return,
+                };
+                write_tun_packet(writer, out).await;
+                return;
+            }
+        }
+    }
+
     // fake-ip 还原：若目标 IP 是 fake-ip，则查表得到原始域名。
     let host = core
         .dns_state
@@ -269,23 +338,30 @@ async fn handle_packet(
     let target = Target { host, port: dport };
 
     // 回包封装：五元组与请求对称，确保系统能匹配到客户端连接。
-    let (IpAddr::V4(client_v4), IpAddr::V4(dest_v4)) = (pkt.src, pkt.dst) else {
+    let (src_ip, dest_ip) = (pkt.src, pkt.dst);
+    if !matches!(
+        (src_ip, dest_ip),
+        (IpAddr::V4(_), IpAddr::V4(_)) | (IpAddr::V6(_), IpAddr::V6(_))
+    ) {
         return;
-    };
+    }
     let w = writer.clone();
     let sink: crate::udp::UdpSink = Arc::new(move |raw| {
         let w = w.clone();
         tokio::spawn(async move {
-            if let Ok(mut guard) = w.writable().await {
-                use std::io::Write;
-                let _ = guard.try_io(|inner| inner.get_ref().write(&raw));
-            }
+            write_tun_packet(&w, raw).await;
         });
     });
-    let wrap = move |resp: &[u8], _t: &Target| {
-        build_ipv4_udp(dest_v4, dport, client_v4, sport, resp)
+    let wrap = move |resp: &[u8], _t: &Target| match (src_ip, dest_ip) {
+        (IpAddr::V4(client), IpAddr::V4(dest)) => {
+            build_ipv4_udp(dest, dport, client, sport, resp)
+        }
+        (IpAddr::V6(client), IpAddr::V6(dest)) => {
+            build_ipv6_udp(dest, dport, client, sport, resp)
+        }
+        _ => Vec::new(),
     };
-    let key = SocketAddr::new(IpAddr::V4(client_v4), sport);
+    let key = SocketAddr::new(src_ip, sport);
     let _ = core
         .udp_sessions
         .send(&core, key, sink, &target, data, wrap)
@@ -312,5 +388,21 @@ mod tests {
         let (sport, dport, data) = parse_udp(&ip.payload).unwrap();
         assert_eq!((sport, dport), (53, 53000));
         assert_eq!(data, b"dns-response");
+    }
+
+    #[test]
+    fn ipv6_udp_roundtrip() {
+        let src = Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111);
+        let dst = Ipv6Addr::new(0xfdfe, 0xdcba, 0x9876, 0, 0, 0, 0, 1);
+        let pkt = build_ipv6_udp(src, 53, dst, 53000, b"v6-dns-response");
+        let ip = parse_ip_packet(&pkt).unwrap();
+        assert_eq!(ip.proto, 17);
+        assert_eq!(ip.src, IpAddr::V6(src));
+        assert_eq!(ip.dst, IpAddr::V6(dst));
+        let (sport, dport, data) = parse_udp(&ip.payload).unwrap();
+        assert_eq!((sport, dport), (53, 53000));
+        assert_eq!(data, b"v6-dns-response");
+        // 校验和不能为 0
+        assert_ne!(&pkt[46..48], &[0, 0]);
     }
 }

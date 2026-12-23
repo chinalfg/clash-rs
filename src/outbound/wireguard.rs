@@ -301,7 +301,7 @@ async fn get_or_create(node: &WireguardNode) -> anyhow::Result<Arc<WgShared>> {
         return Ok(existing.clone());
     }
 
-    let sock = Arc::new(UdpSocket::bind("0.0.0.0:0").await?);
+    let sock = Arc::new(crate::net::bind_udp_for(server).await?);
     let private = StaticSecret::from(node.private_key);
     let public = PublicKey::from(node.public_key);
     let tunn = Tunn::new(

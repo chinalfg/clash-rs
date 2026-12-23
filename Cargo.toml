@@ -1,6 +1,6 @@
 [package]
 name = "clash-rs"
-version = "0.5.4"
+version = "0.5.5"
 edition = "2021"
 description = "A Clash-compatible proxy core written in Rust"
 license = "GPL-3.0-only"
@@ -10,7 +10,7 @@ members = ["vendor/meta-config", "vendor/meta-protocol"]
 resolver = "2"
 
 [workspace.package]
-version = "0.5.4"
+version = "0.5.5"
 edition = "2024"
 rust-version = "1.93"
 license = "GPL-3.0-only"
@@ -60,6 +60,7 @@ serde_yaml = "0.9"
 anyhow = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+socket2 = { version = "0.6", features = ["all"] }
 
 # Shadowsocks AEAD / AEAD-2022 ciphers
 shadowsocks-crypto = { version = "0.8.0", default-features = false, features = ["v2"] }
@@ -99,7 +100,7 @@ zstd = "0.13"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "blocking"] }
 
 # 用户态 TCP/IP 栈（TUN 与 WireGuard 隧道内的 TCP/UDP 流量）
-smoltcp = { version = "0.14", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "socket-tcp", "socket-udp"] }
+smoltcp = { version = "0.14", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-udp"] }
 
 # utilities
 libc = "0.2"

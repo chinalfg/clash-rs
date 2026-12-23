@@ -10,6 +10,7 @@ pub mod controller;
 pub mod core;
 pub mod dns;
 pub mod inbound;
+pub mod net;
 pub mod outbound;
 pub mod proxy;
 pub mod router;
@@ -32,6 +33,21 @@ struct RuntimeState {
 }
 
 static STATE: Mutex<Option<RuntimeState>> = Mutex::new(None);
+
+/// 绑定 mixed 入站监听：allow-lan + ipv6 时用 `[::]:port` 双栈，失败回退 IPv4。
+async fn bind_listener(
+    bind_host: &str,
+    port: u16,
+    ipv6: bool,
+) -> anyhow::Result<tokio::net::TcpListener> {
+    if bind_host == "0.0.0.0" && ipv6 {
+        match net::bind_tcp_dual(port) {
+            Ok(l) => return Ok(l),
+            Err(e) => tracing::warn!("dual-stack listen on {port} failed: {e}"),
+        }
+    }
+    Ok(tokio::net::TcpListener::bind((bind_host, port)).await?)
+}
 
 /// 从 YAML 字符串启动内核，成功返回实际监听的端口，失败返回 -1。
 ///
@@ -88,6 +104,7 @@ pub fn run_standalone(yaml: &str) -> anyhow::Result<()> {
     let cfg = config::Config::from_str(yaml)?;
     let mixed_port = cfg.mixed_port;
     let bind_host = if cfg.allow_lan { "0.0.0.0" } else { "127.0.0.1" };
+    let ipv6 = cfg.ipv6;
     let controller = cfg.external_controller.clone();
     let secret = cfg.secret.clone();
     let tun_fd = cfg.tun.as_ref().and_then(|t| t.enable.then_some(t.file_descriptor)).flatten();
@@ -109,8 +126,8 @@ pub fn run_standalone(yaml: &str) -> anyhow::Result<()> {
         let core = Arc::new(core::Core::new(cfg, dns_state));
         let (shutdown, rx) = watch::channel(false);
 
-        let listener = tokio::net::TcpListener::bind((bind_host, mixed_port)).await?;
-        tracing::info!("clash-rs listening on {bind_host}:{mixed_port}");
+        let listener = bind_listener(bind_host, mixed_port, ipv6).await?;
+        tracing::info!("clash-rs listening on {bind_host}:{mixed_port} (ipv6={ipv6})");
         let core_in = core.clone();
         tokio::spawn(async move {
             if let Err(e) = inbound::serve_with_shutdown(listener, core_in, rx).await {
@@ -141,6 +158,7 @@ fn start_inner(yaml: &str) -> anyhow::Result<u16> {
     let cfg = config::Config::from_str(yaml)?;
     let port = cfg.mixed_port;
     let bind_host = if cfg.allow_lan { "0.0.0.0" } else { "127.0.0.1" };
+    let ipv6 = cfg.ipv6;
 
     let rt = Arc::new(tokio::runtime::Runtime::new()?);
     let dns_state = if cfg.dns.enable {
@@ -161,14 +179,14 @@ fn start_inner(yaml: &str) -> anyhow::Result<u16> {
     let core_clone = core.clone();
     let thread = std::thread::spawn(move || {
         rt_clone.block_on(async move {
-            let listener = match tokio::net::TcpListener::bind((bind_host, port)).await {
+            let listener = match bind_listener(bind_host, port, ipv6).await {
                 Ok(l) => l,
                 Err(e) => {
                     tracing::error!("bind {bind_host}:{port} failed: {e:#}");
                     return;
                 }
             };
-            tracing::info!("clash-rs listening on {bind_host}:{port}");
+            tracing::info!("clash-rs listening on {bind_host}:{port} (ipv6={ipv6})");
             if let Err(e) = inbound::serve_with_shutdown(listener, core_clone, rx).await {
                 tracing::warn!("inbound stopped: {e:#}");
             }
@@ -212,6 +230,7 @@ fn run_blocking(cfg: config::Config) -> anyhow::Result<()> {
     let port = cfg.mixed_port;
     let mode = cfg.mode.clone();
     let bind_host = if cfg.allow_lan { "0.0.0.0" } else { "127.0.0.1" };
+    let ipv6 = cfg.ipv6;
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async move {
         let dns_state = if cfg.dns.enable {
@@ -225,8 +244,8 @@ fn run_blocking(cfg: config::Config) -> anyhow::Result<()> {
         } else {
             None
         };
-        let listener = tokio::net::TcpListener::bind((bind_host, port)).await?;
-        tracing::info!("clash-rs listening on {bind_host}:{port} (mode={mode})");
+        let listener = bind_listener(bind_host, port, ipv6).await?;
+        tracing::info!("clash-rs listening on {bind_host}:{port} (mode={mode}, ipv6={ipv6})");
         let core = Arc::new(core::Core::new(cfg, dns_state));
         inbound::serve(listener, core).await
     })
