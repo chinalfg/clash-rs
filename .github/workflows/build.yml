@@ -37,9 +37,10 @@ jobs:
         run: cargo install cargo-ndk --locked
       - uses: Swatinem/rust-cache@v2
       - name: Build arm64 Android binary + AAR lib
-        env:
-          ANDROID_NDK_HOME: ${{ env.ANDROID_SDK_ROOT }}/ndk/26.1.10909125
         run: |
+          export ANDROID_NDK_HOME="${ANDROID_SDK_ROOT:-$ANDROID_HOME}/ndk/26.1.10909125"
+          echo "Using NDK: $ANDROID_NDK_HOME"
+          ls "$ANDROID_NDK_HOME" > /dev/null
           cargo ndk -t arm64-v8a -o android/jniLibs build --release
           cargo ndk -t arm64-v8a build --release --bin dance-rs || true
       - name: Upload artifact
