@@ -49,6 +49,14 @@ async fn bind_listener(
     Ok(tokio::net::TcpListener::bind((bind_host, port)).await?)
 }
 
+/// 构建 tokio 运行时：固定 2 个 worker，降低移动端线程栈与分配器占用。
+fn build_runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+}
+
 /// 从 YAML 字符串启动内核，成功返回实际监听的端口，失败返回 -1。
 ///
 /// # Safety
@@ -110,7 +118,7 @@ pub fn run_standalone(yaml: &str) -> anyhow::Result<()> {
     let tun_fd = cfg.tun.as_ref().and_then(|t| t.enable.then_some(t.file_descriptor)).flatten();
     let dns_cfg = cfg.dns.clone();
 
-    let rt = tokio::runtime::Runtime::new()?;
+    let rt = build_runtime()?;
     rt.block_on(async move {
         let dns_state = if dns_cfg.enable {
             match dns::start(dns_cfg).await {
@@ -160,7 +168,7 @@ fn start_inner(yaml: &str) -> anyhow::Result<u16> {
     let bind_host = if cfg.allow_lan { "0.0.0.0" } else { "127.0.0.1" };
     let ipv6 = cfg.ipv6;
 
-    let rt = Arc::new(tokio::runtime::Runtime::new()?);
+    let rt = Arc::new(build_runtime()?);
     let dns_state = if cfg.dns.enable {
         match rt.block_on(async { dns::start(cfg.dns.clone()).await }) {
             Ok((state, _handle)) => Some(state),
@@ -231,7 +239,7 @@ fn run_blocking(cfg: config::Config) -> anyhow::Result<()> {
     let mode = cfg.mode.clone();
     let bind_host = if cfg.allow_lan { "0.0.0.0" } else { "127.0.0.1" };
     let ipv6 = cfg.ipv6;
-    let rt = tokio::runtime::Runtime::new()?;
+    let rt = build_runtime()?;
     rt.block_on(async move {
         let dns_state = if cfg.dns.enable {
             match dns::start(cfg.dns.clone()).await {
