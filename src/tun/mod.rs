@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::io::unix::AsyncFd;
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 
 use crate::core::Core;
 use crate::outbound::Target;
@@ -214,6 +214,24 @@ pub fn attach(
             }
         };
         let writer = Arc::new(async_fd);
+        // UDP/QUIC 与 DNS 处理放到独立 worker，避免慢查询/建连阻塞 TUN 主循环。
+        let (udp_tx, udp_rx) = mpsc::channel::<Vec<u8>>(256);
+        let udp_rx = Arc::new(tokio::sync::Mutex::new(udp_rx));
+        for _ in 0..2 {
+            let rx = udp_rx.clone();
+            let w = writer.clone();
+            let c = core.clone();
+            tokio::spawn(async move {
+                loop {
+                    let pkt = {
+                        let mut guard = rx.lock().await;
+                        guard.recv().await
+                    };
+                    let Some(raw) = pkt else { break };
+                    handle_packet(&raw, &w, &c).await;
+                }
+            });
+        }
         let mut stack = tcp::TcpStack::new(dup_fd);
         let mut tick = tokio::time::interval(Duration::from_millis(5));
         let mut buf = vec![0u8; 65535];
@@ -252,7 +270,8 @@ pub fn attach(
                         stack.requeue_tx(left);
                     } else if let Some(ip) = parse_ip_packet(raw) {
                         if ip.proto == 17 {
-                            handle_packet(raw, &writer, &core).await;
+                            // 非阻塞投递给 UDP worker；队列满时丢弃（UDP 无可靠性保证）。
+                            let _ = udp_tx.try_send(raw.to_vec());
                         }
                     }
                 }

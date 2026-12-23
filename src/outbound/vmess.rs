@@ -310,8 +310,10 @@ async fn write_chunk(
     let tag = if sec == VmessSecurity::None { 0 } else { 16 };
     let sealed = body_seal(sec, key, iv, count, plaintext)?;
     let total = plaintext.len() + tag;
-    writer.write_all(&(total as u16).to_be_bytes()).await?;
-    writer.write_all(&sealed).await?;
+    let mut frame = Vec::with_capacity(2 + sealed.len());
+    frame.extend_from_slice(&(total as u16).to_be_bytes());
+    frame.extend_from_slice(&sealed);
+    writer.write_all(&frame).await?;
     writer.flush().await?;
     Ok(())
 }

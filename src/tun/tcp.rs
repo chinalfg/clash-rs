@@ -34,8 +34,8 @@ use tokio::sync::mpsc;
 use crate::core::Core;
 use crate::outbound::Target;
 
-const MAX_SOCKETS: usize = 96;
-const SOCKET_BUFFER: usize = 24 * 1024;
+const MAX_SOCKETS: usize = 64;
+const SOCKET_BUFFER: usize = 64 * 1024;
 const MTU: usize = 1500;
 const CHANNEL_CAP: usize = 64;
 const TCP_KEEP_IDLE: Duration = Duration::from_secs(120);
@@ -237,6 +237,8 @@ impl TcpStack {
         let sock = self.sockets.get_mut::<TcpSocket>(handle);
         sock.abort();
         sock.set_timeout(Some(TCP_KEEP_IDLE.into()));
+        sock.set_nagle_enabled(false);
+        sock.set_ack_delay(None);
         if sock
             .listen(IpListenEndpoint {
                 addr: None,
@@ -363,6 +365,9 @@ impl TcpStack {
             }
         }
 
+        // 本轮从 bridge 写入 socket 的新数据立刻再 poll 一次发出，避免等下一个 tick 才发送。
+        self.iface
+            .poll(SmolInstant::from_millis(now_ms()), &mut self.device, &mut self.sockets);
         self.pending_tx.extend(self.device.tx.drain(..));
         // 返回当前所有待写包，由调用方异步写入 TUN。
         let result: Vec<Vec<u8>> = self.pending_tx.drain(..).collect();

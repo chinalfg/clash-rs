@@ -110,27 +110,10 @@ impl UdpSessions {
             {
                 Ok(tx) => Upstream::Proxied { tx },
                 Err(e) => {
-                    tracing::debug!(
-                        "udp over {} unavailable ({}), falling back to direct",
-                        other.name(),
-                        e
-                    );
-                    let ip = resolve_host(&target.host).await?;
-                    let dest = SocketAddr::new(ip, target.port);
-                    let upstream = Arc::new(crate::net::bind_udp_for(dest).await?);
-                    let up = upstream.clone();
-                    let t = target.clone();
-                    tokio::spawn(async move {
-                        let mut buf = vec![0u8; 65535];
-                        loop {
-                            let (n, _) = match up.recv_from(&mut buf).await {
-                                Ok(v) => v,
-                                Err(_) => break,
-                            };
-                            sink(wrap(&buf[..n], &t));
-                        }
-                    });
-                    Upstream::Direct { upstream, dest }
+                    // 代理节点不支持 UDP 中继时直接丢弃，不能回退直连：
+                    // 直连既会泄漏流量，又会触发系统 DNS 查询阻塞在 TUN 循环里。
+                    tracing::debug!("udp over {} unavailable: {}", other.name(), e);
+                    anyhow::bail!("udp over {} unavailable: {e}", other.name());
                 }
             },
         };

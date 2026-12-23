@@ -266,6 +266,10 @@ async fn handle_query(
                 Some(IpAddr::V6(ip)),
             ));
         }
+        // HTTPS(65)/SVCB(64) 在 fake-ip 模式下直接回空 NOERROR，避免走上游超时拖慢解析。
+        if qtype == 64 || qtype == 65 {
+            return Ok(build_nodata(txid, &query[12..question_end]));
+        }
     }
 
     // 转发到上游 DNS，解析应答中的 A/AAAA 记录。
@@ -398,6 +402,19 @@ fn extract_answer_ip(resp: &[u8], qtype: u16) -> Option<IpAddr> {
     None
 }
 
+/// 构造空应答（NOERROR，0 条记录）。
+fn build_nodata(txid: u16, question: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(question.len() + 12);
+    out.extend_from_slice(&txid.to_be_bytes());
+    out.extend_from_slice(&0x8180u16.to_be_bytes());
+    out.extend_from_slice(&1u16.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
+    out.extend_from_slice(question);
+    out
+}
+
 fn build_response(
     txid: u16,
     question: &[u8],
@@ -515,6 +532,29 @@ mod tests {
         let mut got = [0u8; 16];
         got.copy_from_slice(&resp6[resp6.len() - 16..]);
         assert_eq!(Ipv6Addr::from(got), state.allocate_v6("example.com"));
+    }
+
+    #[tokio::test]
+    async fn fake_ip_https_svcb_returns_fast_nodata() {
+        let cfg = DnsConfig {
+            fake_ip: true,
+            ..Default::default()
+        };
+        let state = DnsState::new(&cfg);
+        let mut q = Vec::new();
+        q.extend_from_slice(&[0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0]);
+        for label in ["example", "com"] {
+            q.push(label.len() as u8);
+            q.extend_from_slice(label.as_bytes());
+        }
+        q.push(0);
+        q.extend_from_slice(&65u16.to_be_bytes()); // HTTPS / SVCB
+        q.extend_from_slice(&1u16.to_be_bytes());
+        let start = std::time::Instant::now();
+        let resp = state.handle(&q).await.unwrap();
+        assert!(start.elapsed() < std::time::Duration::from_millis(200));
+        assert_eq!(u16::from_be_bytes([resp[6], resp[7]]), 0); // ANCOUNT = 0
+        assert_eq!(resp[3] & 0x0f, 0); // NOERROR
     }
 
     #[test]
