@@ -296,6 +296,18 @@ impl Core {
         json!({"rules": rules})
     }
 
+    /// 按名称取出用于延迟探测的出站：节点名直接返回，组名按其当前选中项解析。
+    pub fn proxy_for_probe(&self, name: &str) -> Option<Proxy> {
+        if let Some(p) = self.proxies.get(name) {
+            return Some(p.clone());
+        }
+        if self.groups.contains_key(name) {
+            let selected = self.selected.read().unwrap().clone();
+            return resolve_groups_with_selected(name, &self.proxies, &self.groups, &selected).ok();
+        }
+        None
+    }
+
     pub fn select_group(&self, group: &str, node: &str) -> bool {
         let Some(g) = self.groups.get(group) else {
             return false;

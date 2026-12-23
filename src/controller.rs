@@ -153,8 +153,11 @@ async fn write_response(
     Ok(())
 }
 
-async fn route(method: &str, path: &str, body: &[u8], core: &Arc<Core>) -> (u16, Value) {
-    let path = path.split('?').next().unwrap_or(path).trim_end_matches('/');
+async fn route(method: &str, raw_path: &str, body: &[u8], core: &Arc<Core>) -> (u16, Value) {
+    let (raw_path, query) = raw_path.split_once('?').unwrap_or((raw_path, ""));
+    // 前端会对中文节点/组名做 percent-encoding，这里必须解码后才能匹配。
+    let decoded = percent_decode(raw_path);
+    let path = decoded.trim_end_matches('/');
     match (method, path) {
         ("GET", "/version") => (
             200,
@@ -174,7 +177,18 @@ async fn route(method: &str, path: &str, body: &[u8], core: &Arc<Core>) -> (u16,
         ("GET", "/providers/proxies") => (200, json!({"providers": {}})),
         ("GET", "") => (200, json!({"hello": "clash-rs"})),
         ("GET", p) if p.starts_with("/proxies/") && p.ends_with("/delay") => {
-            (200, json!({"delay": 0}))
+            let name = &p["/proxies/".len()..p.len() - "/delay".len()];
+            let Some(proxy) = core.proxy_for_probe(name) else {
+                return (404, json!({"detail": "proxy not found"}));
+            };
+            let timeout_ms = query_param(query, "timeout")
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(5000)
+                .clamp(500, 15000);
+            let url = query_param(query, "url")
+                .unwrap_or_else(|| "https://www.gstatic.com/generate_204".to_string());
+            let delay = probe_proxy(&proxy, &url, std::time::Duration::from_millis(timeout_ms)).await;
+            (200, json!({"delay": delay}))
         }
         ("POST", p) | ("PUT", p) if p.starts_with("/proxies/") => {
             let name = &p["/proxies/".len()..];
@@ -199,5 +213,176 @@ async fn route(method: &str, path: &str, body: &[u8], core: &Arc<Core>) -> (u16,
         }
         ("DELETE", p) if p.starts_with("/connections/") => (204, json!({})),
         _ => (404, json!({"detail": "not found"})),
+    }
+}
+
+/// 解码 URL 中的 percent-encoding（UTF-8）。
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        if bytes[i] == b'+' {
+            out.push(b' ');
+        } else {
+            out.push(bytes[i]);
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(c: u8) -> Option<u8> {
+    match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        b'A'..=b'F' => Some(c - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn query_param(query: &str, key: &str) -> Option<String> {
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == key {
+                return Some(percent_decode(v));
+            }
+        }
+    }
+    None
+}
+
+/// 解析探测 URL：返回 `(是否 TLS, 主机, 端口, 路径)`。
+fn parse_probe_url(url: &str) -> anyhow::Result<(bool, String, u16, String)> {
+    let (scheme, rest) = url
+        .split_once("://")
+        .ok_or_else(|| anyhow::anyhow!("invalid probe url"))?;
+    let tls = scheme.eq_ignore_ascii_case("https");
+    let default_port = if tls { 443 } else { 80 };
+    let (authority, path) = match rest.split_once('/') {
+        Some((a, p)) => (a, format!("/{p}")),
+        None => (rest, "/".to_string()),
+    };
+    let authority = authority.rsplit('@').next().unwrap_or(authority);
+    let (host, port) = if let Some(rest6) = authority.strip_prefix('[') {
+        let (h, tail) = rest6
+            .split_once(']')
+            .ok_or_else(|| anyhow::anyhow!("invalid probe host"))?;
+        let p = tail
+            .strip_prefix(':')
+            .and_then(|p| p.parse::<u16>().ok())
+            .unwrap_or(default_port);
+        (h.to_string(), p)
+    } else if let Some((h, p)) = authority.rsplit_once(':') {
+        match p.parse::<u16>() {
+            Ok(port) => (h.to_string(), port),
+            Err(_) => (authority.to_string(), default_port),
+        }
+    } else {
+        (authority.to_string(), default_port)
+    };
+    if host.is_empty() {
+        anyhow::bail!("empty probe host");
+    }
+    Ok((tls, host, port, path))
+}
+
+/// 通过指定出站请求一次探测 URL，成功返回毫秒延迟，失败返回 0。
+async fn probe_proxy(proxy: &crate::config::Proxy, url: &str, timeout: std::time::Duration) -> u64 {
+    match tokio::time::timeout(timeout, probe_inner(proxy, url)).await {
+        Ok(Ok(ms)) => ms,
+        _ => 0,
+    }
+}
+
+async fn probe_inner(proxy: &crate::config::Proxy, url: &str) -> anyhow::Result<u64> {
+    use std::time::Instant;
+
+    let (tls, host, port, path) = parse_probe_url(url)?;
+    let start = Instant::now();
+    let target = crate::outbound::Target {
+        host: host.clone(),
+        port,
+    };
+    let conn = crate::outbound::connect_outbound(proxy, &target).await?;
+    let (client, server) = tokio::io::duplex(64 * 1024);
+    let relay = tokio::spawn(async move {
+        let _ = conn.relay(server).await;
+    });
+    let result = async {
+        if tls {
+            let mut stream = crate::outbound::tls::connect_any(client, &host, false).await?;
+            probe_http(&mut stream, &host, &path, start).await
+        } else {
+            let mut stream = client;
+            probe_http(&mut stream, &host, &path, start).await
+        }
+    }
+    .await;
+    relay.abort();
+    result
+}
+
+async fn probe_http<S>(
+    stream: &mut S,
+    host: &str,
+    path: &str,
+    start: std::time::Instant,
+) -> anyhow::Result<u64>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let req = format!(
+        "GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: clash-rs\r\nAccept: */*\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(req.as_bytes()).await?;
+    stream.flush().await?;
+    let mut buf = [0u8; 64];
+    let n = stream.read(&mut buf).await?;
+    if n == 0 {
+        anyhow::bail!("probe empty response");
+    }
+    Ok((start.elapsed().as_millis() as u64).max(1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn percent_decode_chinese_and_spaces() {
+        assert_eq!(percent_decode("%E5%9B%BD%E5%A4%96%E4%BB%A3%E7%90%86"), "国外代理");
+        assert_eq!(percent_decode("a+b%20c"), "a b c");
+        assert_eq!(percent_decode("%E5%89%A9%E4%BD%99%E6%B5%81%E9%87%8F%EF%BC%9A98.53%20GB"), "剩余流量：98.53 GB");
+    }
+
+    #[test]
+    fn parse_probe_urls() {
+        let (tls, host, port, path) =
+            parse_probe_url("https://www.gstatic.com/generate_204").unwrap();
+        assert!(tls);
+        assert_eq!((host.as_str(), port, path.as_str()), ("www.gstatic.com", 443, "/generate_204"));
+
+        let (tls, host, port, path) = parse_probe_url("http://example.com:8080/ping?x=1").unwrap();
+        assert!(!tls);
+        assert_eq!((host.as_str(), port, path.as_str()), ("example.com", 8080, "/ping?x=1"));
+    }
+
+    #[test]
+    fn query_params_are_decoded() {
+        let q = "timeout=3000&url=https%3A%2F%2Fwww.gstatic.com%2Fgenerate_204";
+        assert_eq!(query_param(q, "timeout").as_deref(), Some("3000"));
+        assert_eq!(
+            query_param(q, "url").as_deref(),
+            Some("https://www.gstatic.com/generate_204")
+        );
     }
 }

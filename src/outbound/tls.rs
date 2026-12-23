@@ -56,6 +56,18 @@ pub async fn connect(
     server: &str,
     skip_cert_verify: bool,
 ) -> anyhow::Result<TlsStream<TcpStream>> {
+    connect_any(stream, server, skip_cert_verify).await
+}
+
+/// 在任意异步流上建立 TLS（延迟探测等场景可绕过 TCP 出站连接包装）。
+pub async fn connect_any<S>(
+    stream: S,
+    server: &str,
+    skip_cert_verify: bool,
+) -> anyhow::Result<TlsStream<S>>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
     #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let config = if skip_cert_verify {

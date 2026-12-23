@@ -66,22 +66,27 @@ pub async fn handle(mut stream: TcpStream, core: Arc<Core>) -> anyhow::Result<()
     };
 
     let target = Target { host, port };
+    let rest = head[request_line.len()..].to_string();
+    let rewritten = format!("{method} {path} {version}{rest}");
     let conn = core.connect_target(&target, src_ip).await?;
     match conn {
         OutboundConn::Plain(mut out) => {
-            let rest = &head[request_line.len()..];
-            let rewritten = format!("{method} {path} {version}{rest}");
             out.write_all(rewritten.as_bytes()).await?;
             let _ = tokio::io::copy_bidirectional(&mut stream, &mut out).await?;
             stream.shutdown().await.ok();
             Ok(())
         }
-        _ => {
-            // 加密出站（SS/VMess）的普通 HTTP 代理暂不支持；HTTPS 请走 CONNECT。
-            stream
-                .write_all(b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\n\r\n")
-                .await?;
-            anyhow::bail!("plain HTTP over encrypted outbound is not supported")
+        other => {
+            // 加密出站（SS/VMess/VLESS 等）同样支持普通 HTTP：用 duplex 桥接读写。
+            let (mut client, server) = tokio::io::duplex(64 * 1024);
+            let relay = tokio::spawn(async move {
+                let _ = other.relay(server).await;
+            });
+            client.write_all(rewritten.as_bytes()).await?;
+            let _ = tokio::io::copy_bidirectional(&mut stream, &mut client).await;
+            relay.abort();
+            stream.shutdown().await.ok();
+            Ok(())
         }
     }
 }
