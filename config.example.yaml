@@ -1,5 +1,5 @@
-# clash-rs 示例配置（Clash 格式子集）
-# 用法：./target/release/clash-rs config.example.yaml
+# dance-rs 示例配置（Clash 格式子集）
+# 用法：./target/release/dance-rs config.example.yaml
 
 mixed-port: 7890
 allow-lan: false

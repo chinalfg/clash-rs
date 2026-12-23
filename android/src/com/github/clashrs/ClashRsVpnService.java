@@ -7,7 +7,7 @@ import android.os.ParcelFileDescriptor;
 import java.io.IOException;
 
 /**
- * 可直接接入的 Android VpnService 示例：把整机 TCP/UDP 流量交给 clash-rs 内核。
+ * 可直接接入的 Android VpnService 示例：把整机 TCP/UDP 流量交给 dance-rs 内核。
  *
  * <p>使用方式：
  * <ol>
@@ -42,7 +42,7 @@ public class ClashRsVpnService extends VpnService {
         stopCore();
         try {
             Builder builder = new Builder()
-                    .setSession("clash-rs")
+                    .setSession("dance-rs")
                     .setMtu(1500)
                     .addAddress("10.0.0.1", 32)
                     .addRoute("0.0.0.0", 0)

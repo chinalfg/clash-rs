@@ -1,4 +1,4 @@
-//! clash-rs 库入口。
+//! dance-rs 库入口。
 //!
 //! 提供两层能力：
 //! - Rust 侧：`start_file_blocking` / `config::Config::from_str`
@@ -127,7 +127,7 @@ pub fn run_standalone(yaml: &str) -> anyhow::Result<()> {
         let (shutdown, rx) = watch::channel(false);
 
         let listener = bind_listener(bind_host, mixed_port, ipv6).await?;
-        tracing::info!("clash-rs listening on {bind_host}:{mixed_port} (ipv6={ipv6})");
+        tracing::info!("dance-rs listening on {bind_host}:{mixed_port} (ipv6={ipv6})");
         let core_in = core.clone();
         tokio::spawn(async move {
             if let Err(e) = inbound::serve_with_shutdown(listener, core_in, rx).await {
@@ -145,7 +145,7 @@ pub fn run_standalone(yaml: &str) -> anyhow::Result<()> {
         if let Some(addr) = controller {
             controller::spawn(&addr, secret, core.clone(), shutdown.subscribe())?;
         }
-        tracing::info!("clash-rs ready (v{})", env!("CARGO_PKG_VERSION"));
+        tracing::info!("dance-rs ready (v{})", env!("CARGO_PKG_VERSION"));
         std::future::pending::<()>().await;
         #[allow(unreachable_code)]
         Ok::<(), anyhow::Error>(())
@@ -186,7 +186,7 @@ fn start_inner(yaml: &str) -> anyhow::Result<u16> {
                     return;
                 }
             };
-            tracing::info!("clash-rs listening on {bind_host}:{port} (ipv6={ipv6})");
+            tracing::info!("dance-rs listening on {bind_host}:{port} (ipv6={ipv6})");
             if let Err(e) = inbound::serve_with_shutdown(listener, core_clone, rx).await {
                 tracing::warn!("inbound stopped: {e:#}");
             }
@@ -245,7 +245,7 @@ fn run_blocking(cfg: config::Config) -> anyhow::Result<()> {
             None
         };
         let listener = bind_listener(bind_host, port, ipv6).await?;
-        tracing::info!("clash-rs listening on {bind_host}:{port} (mode={mode}, ipv6={ipv6})");
+        tracing::info!("dance-rs listening on {bind_host}:{port} (mode={mode}, ipv6={ipv6})");
         let core = Arc::new(core::Core::new(cfg, dns_state));
         inbound::serve(listener, core).await
     })

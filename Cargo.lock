@@ -521,50 +521,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "clash-rs"
-version = "0.5.6"
-dependencies = [
- "aes 0.8.4",
- "aes-gcm 0.10.3",
- "anyhow",
- "base64 0.22.1",
- "blake2",
- "blake3",
- "boringtun",
- "bytes",
- "chacha20poly1305 0.10.1",
- "cipher 0.4.4",
- "h3",
- "h3-quinn",
- "hmac",
- "http",
- "jni 0.21.1",
- "libc",
- "md-5",
- "meta-config",
- "meta-protocol",
- "quinn",
- "rand 0.8.8",
- "regex",
- "reqwest",
- "rustls",
- "serde",
- "serde_json",
- "serde_yaml",
- "sha1",
- "sha2",
- "shadowsocks-crypto",
- "smoltcp",
- "socket2",
- "tokio",
- "tokio-rustls",
- "tracing",
- "tracing-subscriber",
- "webpki-roots 0.26.11",
- "zstd",
-]
-
-[[package]]
 name = "cmake"
 version = "0.1.58"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -720,6 +676,50 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "dance-rs"
+version = "0.5.7"
+dependencies = [
+ "aes 0.8.4",
+ "aes-gcm 0.10.3",
+ "anyhow",
+ "base64 0.22.1",
+ "blake2",
+ "blake3",
+ "boringtun",
+ "bytes",
+ "chacha20poly1305 0.10.1",
+ "cipher 0.4.4",
+ "h3",
+ "h3-quinn",
+ "hmac",
+ "http",
+ "jni 0.21.1",
+ "libc",
+ "md-5",
+ "meta-config",
+ "meta-protocol",
+ "quinn",
+ "rand 0.8.8",
+ "regex",
+ "reqwest",
+ "rustls",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "sha1",
+ "sha2",
+ "shadowsocks-crypto",
+ "smoltcp",
+ "socket2",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+ "tracing-subscriber",
+ "webpki-roots 0.26.11",
+ "zstd",
 ]
 
 [[package]]
@@ -1626,7 +1626,7 @@ checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
 name = "meta-config"
-version = "0.5.6"
+version = "0.5.7"
 dependencies = [
  "aes 0.8.4",
  "anyhow",
@@ -1645,7 +1645,7 @@ dependencies = [
 
 [[package]]
 name = "meta-protocol"
-version = "0.5.6"
+version = "0.5.7"
 dependencies = [
  "aes-gcm 0.10.3",
  "anyhow",

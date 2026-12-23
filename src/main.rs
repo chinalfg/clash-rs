@@ -1,4 +1,4 @@
-//! clash-rs CLI：兼容 App 外部内核契约 `-d <dir> -f <yaml>` 与 `-v`。
+//! dance-rs CLI：兼容 App 外部内核契约 `-d <dir> -f <yaml>` 与 `-v`。
 
 fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
@@ -10,7 +10,7 @@ fn main() -> anyhow::Result<()> {
 
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "-v" || a == "--version") {
-        println!("clash-rs {}", env!("CARGO_PKG_VERSION"));
+        println!("dance-rs {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
 
@@ -51,5 +51,5 @@ fn main() -> anyhow::Result<()> {
         }
     }
     let text = std::fs::read_to_string(&path)?;
-    clash_rs::run_standalone(&text)
+    dance_rs::run_standalone(&text)
 }

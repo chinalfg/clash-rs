@@ -433,7 +433,7 @@ fn now_ms() -> i64 {
         .as_millis() as i64
 }
 
-/// 将 smoltcp 的 TCP 字节流桥接到 clash-rs 的出站连接。
+/// 将 smoltcp 的 TCP 字节流桥接到 dance-rs 的出站连接。
 async fn bridge(
     core: Arc<Core>,
     target: Target,

@@ -161,7 +161,7 @@ async fn route(method: &str, raw_path: &str, body: &[u8], core: &Arc<Core>) -> (
     match (method, path) {
         ("GET", "/version") => (
             200,
-            json!({"version": format!("clash-rs {}", env!("CARGO_PKG_VERSION"))}),
+            json!({"version": format!("dance-rs {}", env!("CARGO_PKG_VERSION"))}),
         ),
         ("GET", "/configs") => (200, core.configs_json()),
         ("PATCH", "/configs") | ("PUT", "/configs") => {
@@ -175,7 +175,7 @@ async fn route(method: &str, raw_path: &str, body: &[u8], core: &Arc<Core>) -> (
         ("GET", "/proxies") => (200, core.proxies_json()),
         ("GET", "/rules") => (200, core.rules_json()),
         ("GET", "/providers/proxies") => (200, json!({"providers": {}})),
-        ("GET", "") => (200, json!({"hello": "clash-rs"})),
+        ("GET", "") => (200, json!({"hello": "dance-rs"})),
         ("GET", p) if p.starts_with("/proxies/") && p.ends_with("/delay") => {
             let name = &p["/proxies/".len()..p.len() - "/delay".len()];
             let Some(proxy) = core.proxy_for_probe(name) else {
@@ -341,7 +341,7 @@ where
 {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let req = format!(
-        "GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: clash-rs\r\nAccept: */*\r\nConnection: close\r\n\r\n"
+        "GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: dance-rs\r\nAccept: */*\r\nConnection: close\r\n\r\n"
     );
     stream.write_all(req.as_bytes()).await?;
     stream.flush().await?;

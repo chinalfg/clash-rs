@@ -1,9 +1,9 @@
 package com.github.clashrs;
 
-/** clash-rs Rust 代理内核的 Android JNI 桥接。 */
+/** dance-rs Rust 代理内核的 Android JNI 桥接。 */
 public final class ClashRs {
     static {
-        System.loadLibrary("clash_rs");
+        System.loadLibrary("dance_rs");
     }
 
     private ClashRs() {}

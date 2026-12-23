@@ -1,8 +1,8 @@
-# clash-rs
+# dance-rs
 
 一个用 **Rust** 编写的、Clash 配置兼容的代理内核，支持 **Linux 命令行**与 **Android AAR（JNI）** 两种形态，可以作为 Android VPN 内核接管整机 TCP/UDP 流量。
 
-对标 FlClash 新版采用的 Rust 内核思路：把「壳」（UI）与「芯」（代理核心）分离，`clash-rs` 就是那颗「芯」——纯 Rust、异步（tokio）、无 UI 依赖、无 GC，空闲内存约 3.5 MB（同机实测约为 Go 版 mihomo 的 1/12）。
+对标 FlClash 新版采用的 Rust 内核思路：把「壳」（UI）与「芯」（代理核心）分离，`dance-rs` 就是那颗「芯」——纯 Rust、异步（tokio）、无 UI 依赖、无 GC，空闲内存约 3.5 MB（同机实测约为 Go 版 mihomo 的 1/12）。
 
 ## 特性
 
@@ -14,7 +14,7 @@
 | DNS | 内置 UDP DNS 服务器，**fake-ip**（198.18.0.0/16 映射与域名还原）、上游转发、`fake-ip-filter` |
 | 路由 | `DOMAIN` / `DOMAIN-SUFFIX` / `DOMAIN-KEYWORD` / `DOMAIN-REGEX` / `IP-CIDR` / `GEOIP` / `GEOSITE` / `DST-PORT` / `SRC-IP-CIDR` / `MATCH` + `REJECT` |
 | 代理组 | `select` / `url-test` / `fallback`（当前取首成员） |
-| Android | `cargo-ndk` 编出 arm64-v8a / armeabi-v7a / x86_64 的 `libclash_rs.so`，配 `ClashRs.java` + `ClashRsVpnService.java` 打包成 AAR |
+| Android | `cargo-ndk` 编出 arm64-v8a / armeabi-v7a / x86_64 的 `libdance_rs.so`，配 `ClashRs.java` + `ClashRsVpnService.java` 打包成 AAR |
 
 ## 架构
 
@@ -62,7 +62,7 @@ src/
 
 ```bash
 cargo build --release
-./target/release/clash-rs config.example.yaml
+./target/release/dance-rs config.example.yaml
 ```
 
 系统代理设为 `127.0.0.1:7890`（HTTP / SOCKS5 均支持）。
@@ -120,8 +120,8 @@ ClashRs.stop();
 
 ```bash
 export ANDROID_NDK_HOME=/opt/android-sdk/ndk/26.1.10909125
-cargo ndk -t arm64-v8a build --release --bin clash-rs
-gzip -9 -c target/aarch64-linux-android/release/clash-rs > preset/clash-rs.gz
+cargo ndk -t arm64-v8a build --release --bin dance-rs
+gzip -9 -c target/aarch64-linux-android/release/dance-rs > preset/dance-rs.gz
 ```
 
 ## 已验证
