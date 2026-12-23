@@ -1,12 +1,7 @@
 //! dance-rs CLI：兼容 App 外部内核契约 `-d <dir> -f <yaml>` 与 `-v`。
 
 fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .init();
+    dance_rs::logs::init_tracing();
 
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "-v" || a == "--version") {

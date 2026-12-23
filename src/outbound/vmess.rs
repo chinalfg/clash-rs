@@ -13,7 +13,7 @@ use rand::RngCore;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use super::{connect_server, Target};
+use super::Target;
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -82,7 +82,24 @@ pub struct VmessConn {
 
 impl VmessConn {
     pub async fn connect(node: &VmessNode, target: &Target) -> anyhow::Result<Self> {
-        let base = connect_server(&node.server, node.port, node.tls, node.skip_cert_verify).await?;
+        let base = tokio::net::TcpStream::connect((node.server.as_str(), node.port)).await?;
+        Self::connect_over(Box::new(base), node, target).await
+    }
+
+    /// 在已有流上建 VMess 隧道（relay 链式转发用；TLS 已由 connect() 叠加，
+    /// 经前一跳时若 node.tls 则在此叠加）。
+    pub async fn connect_over(
+        base: meta_protocol::BoxStream,
+        node: &VmessNode,
+        target: &Target,
+    ) -> anyhow::Result<Self> {
+        let base: meta_protocol::BoxStream = if node.tls {
+            Box::new(
+                super::tls::connect_any(base, &node.server, node.skip_cert_verify).await?,
+            )
+        } else {
+            base
+        };
         let mut stream: meta_protocol::BoxStream = if node.network.eq_ignore_ascii_case("ws") {
             let authority = format!("{}:{}", node.server, node.port);
             let (ws, _) = meta_protocol::websocket::connect(

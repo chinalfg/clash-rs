@@ -38,6 +38,8 @@ pub enum ProxyStream {
     Meta(meta_protocol::BoxStream),
     Quic(hysteria2::QuicStream),
     Tuic(tuic::TuicStream),
+    /// 任意已握手流（relay 链式转发 / TLS 叠加后）。
+    Boxed(meta_protocol::BoxStream),
 }
 
 impl AsyncRead for ProxyStream {
@@ -52,6 +54,7 @@ impl AsyncRead for ProxyStream {
             Self::Meta(s) => Pin::new(s).poll_read(cx, buf),
             Self::Quic(s) => Pin::new(s).poll_read(cx, buf),
             Self::Tuic(s) => Pin::new(s).poll_read(cx, buf),
+            Self::Boxed(s) => Pin::new(s).poll_read(cx, buf),
         }
     }
 }
@@ -68,6 +71,7 @@ impl AsyncWrite for ProxyStream {
             Self::Meta(s) => Pin::new(s).poll_write(cx, buf),
             Self::Quic(s) => Pin::new(s).poll_write(cx, buf),
             Self::Tuic(s) => Pin::new(s).poll_write(cx, buf),
+            Self::Boxed(s) => Pin::new(s).poll_write(cx, buf),
         }
     }
 
@@ -78,6 +82,7 @@ impl AsyncWrite for ProxyStream {
             Self::Meta(s) => Pin::new(s).poll_flush(cx),
             Self::Quic(s) => Pin::new(s).poll_flush(cx),
             Self::Tuic(s) => Pin::new(s).poll_flush(cx),
+            Self::Boxed(s) => Pin::new(s).poll_flush(cx),
         }
     }
 
@@ -88,6 +93,7 @@ impl AsyncWrite for ProxyStream {
             Self::Meta(s) => Pin::new(s).poll_shutdown(cx),
             Self::Quic(s) => Pin::new(s).poll_shutdown(cx),
             Self::Tuic(s) => Pin::new(s).poll_shutdown(cx),
+            Self::Boxed(s) => Pin::new(s).poll_shutdown(cx),
         }
     }
 }
@@ -150,6 +156,17 @@ pub async fn connect_server(
 
 /// 通过 BoringSSL 协议栈建立 VLESS 连接，支持 Reality / XTLS Vision / 浏览器 TLS 指纹。
 async fn connect_vless_meta(proxy: &Proxy, target: &Target) -> anyhow::Result<meta_protocol::BoxStream> {
+    let (server, port) = proxy
+        .server_addr()
+        .ok_or_else(|| anyhow::anyhow!("expected VLESS proxy"))?;
+    let mp = vless_meta_config(proxy)?;
+    let mt = meta_protocol::Target::new(target.host.clone(), target.port)?;
+    let tcp = TcpStream::connect((server.as_str(), port)).await?;
+    meta_protocol::vless::connect(tcp, &mp, &mt, 1).await
+}
+
+/// 把 VLESS 节点转成 meta-config 的 Proxy（高级栈配置构造，connect 与 relay 共用）。
+fn vless_meta_config(proxy: &Proxy) -> anyhow::Result<meta_config::Proxy> {
     let Proxy::Vless {
         name,
         server,
@@ -216,10 +233,18 @@ async fn connect_vless_meta(proxy: &Proxy, target: &Target) -> anyhow::Result<me
             serde_yaml::to_value(w.to_meta()).unwrap_or(serde_yaml::Value::Null),
         );
     }
-    let mp: meta_config::Proxy = serde_yaml::from_value(serde_yaml::Value::Mapping(doc))?;
+    Ok(serde_yaml::from_value(serde_yaml::Value::Mapping(doc))?)
+}
+
+/// VLESS 高级栈在已有流上连接（relay 用）。
+async fn connect_vless_meta_over(
+    proxy: &Proxy,
+    target: &Target,
+    via: meta_protocol::BoxStream,
+) -> anyhow::Result<meta_protocol::BoxStream> {
+    let mp = vless_meta_config(proxy)?;
     let mt = meta_protocol::Target::new(target.host.clone(), target.port)?;
-    let tcp = TcpStream::connect((server.as_str(), *port)).await?;
-    meta_protocol::vless::connect(tcp, &mp, &mt, 1).await
+    meta_protocol::vless::connect(via, &mp, &mt, 1).await
 }
 
 /// 出站连接：直连/SOCKS5/HTTP/VLESS/Trojan 握手后为明文流，Shadowsocks/VMess 为加密隧道。
@@ -243,10 +268,10 @@ impl OutboundConn {
         crate::core::TRAFFIC.conn_open();
         let result = match self {
             OutboundConn::Plain(mut stream) => {
-                let (a, b) = tokio::io::copy_bidirectional(&mut client, &mut stream).await?;
-                crate::core::TRAFFIC.add_up(a);
-                crate::core::TRAFFIC.add_down(b);
-                client.shutdown().await.ok();
+                // 实时计数：/traffic 速率不依赖连接关闭。
+                let mut client = CountingStream { inner: client };
+                let _ = tokio::io::copy_bidirectional(&mut client, &mut stream).await?;
+                client.inner.shutdown().await.ok();
                 Ok(())
             }
             OutboundConn::Shadowsocks(ss) => ss.relay(client).await,
@@ -254,14 +279,281 @@ impl OutboundConn {
             OutboundConn::Vmess(vm) => vm.relay(client).await,
             OutboundConn::DnsHijack => relay_dns_hijack(client).await,
             OutboundConn::Wireguard(mut stream) => {
-                let (a, b) = tokio::io::copy_bidirectional(&mut client, &mut stream).await?;
-                crate::core::TRAFFIC.add_up(a);
-                crate::core::TRAFFIC.add_down(b);
+                let mut client = CountingStream { inner: client };
+                let _ = tokio::io::copy_bidirectional(&mut client, &mut stream).await?;
                 Ok(())
             }
         };
         crate::core::TRAFFIC.conn_close();
         result
+    }
+}
+
+/// 客户端流计数包装：读到的数据计入下行，写出的数据计入上行。
+struct CountingStream<C> {
+    inner: C,
+}
+
+impl<C: AsyncRead + Unpin> AsyncRead for CountingStream<C> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        let result = Pin::new(&mut self.get_mut().inner).poll_read(cx, buf);
+        if let Poll::Ready(Ok(())) = &result {
+            let n = buf.filled().len().saturating_sub(before);
+            if n > 0 {
+                crate::core::TRAFFIC.add_down(n as u64);
+            }
+        }
+        result
+    }
+}
+
+impl<C: AsyncWrite + Unpin> AsyncWrite for CountingStream<C> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let result = Pin::new(&mut self.get_mut().inner).poll_write(cx, buf);
+        if let Poll::Ready(Ok(n)) = &result {
+            if *n > 0 {
+                crate::core::TRAFFIC.add_up(*n as u64);
+            }
+        }
+        result
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+
+impl OutboundConn {
+    /// 把已建立的出站连接变成一条普通字节流（relay 前一跳用）。
+    /// 加密隧道通过 duplex 桥接，转发任务在后台运行。
+    pub fn into_boxed_stream(self) -> meta_protocol::BoxStream {
+        match self {
+            OutboundConn::Plain(stream) => Box::new(stream),
+            other => {
+                let (client, server) = tokio::io::duplex(64 * 1024);
+                tokio::spawn(async move {
+                    let _ = other.relay(server).await;
+                });
+                Box::new(client)
+            }
+        }
+    }
+}
+
+/// relay 链式连接：依次经链中节点转发，最后一跳连到 target。
+pub async fn connect_relay(chain: &[Proxy], target: &Target) -> anyhow::Result<OutboundConn> {
+    let mut iter = chain.iter().peekable();
+    let first = iter
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("relay chain is empty"))?;
+    // 第一跳的目标是第二跳的服务器（无第二跳则直达 target）。
+    let first_target = match iter.peek() {
+        Some(next) => server_target(next)?,
+        None => target.clone(),
+    };
+    let mut conn = connect_outbound(first, &first_target).await?;
+    while let Some(hop) = iter.next() {
+        let hop_target = match iter.peek() {
+            Some(next) => server_target(next)?,
+            None => target.clone(),
+        };
+        conn = connect_outbound_via(hop, &hop_target, conn.into_boxed_stream()).await?;
+    }
+    Ok(conn)
+}
+
+fn server_target(proxy: &Proxy) -> anyhow::Result<Target> {
+    proxy
+        .server_addr()
+        .map(|(host, port)| Target { host, port })
+        .ok_or_else(|| anyhow::anyhow!("relay hop {} has no server address", proxy.name()))
+}
+
+/// 在已有流（前一跳隧道）之上建立到 target 的出站连接。
+/// QUIC/UDP 类协议（Hysteria2/TUIC/WireGuard）无法在 TCP 流上叠加，明确报错。
+pub async fn connect_outbound_via(
+    proxy: &Proxy,
+    target: &Target,
+    via: meta_protocol::BoxStream,
+) -> anyhow::Result<OutboundConn> {
+    match proxy {
+        Proxy::Direct { .. } => Ok(OutboundConn::Plain(ProxyStream::Boxed(via))),
+        Proxy::Socks5 {
+            username, password, ..
+        } => {
+            let node = socks5::Socks5Node {
+                server: String::new(),
+                port: 0,
+                username: username.clone(),
+                password: password.clone(),
+            };
+            let stream = socks5::handshake(via, &node, target).await?;
+            Ok(OutboundConn::Plain(ProxyStream::Boxed(stream)))
+        }
+        Proxy::Http {
+            username, password, ..
+        } => {
+            let node = http::HttpNode {
+                server: String::new(),
+                port: 0,
+                username: username.clone(),
+                password: password.clone(),
+            };
+            let stream = http::handshake(via, &node, target).await?;
+            Ok(OutboundConn::Plain(ProxyStream::Boxed(stream)))
+        }
+        Proxy::Trojan {
+            server,
+            port,
+            password,
+            sni,
+            skip_cert_verify,
+            ..
+        } => {
+            let node = trojan::TrojanNode {
+                server: server.clone(),
+                port: *port,
+                password: password.clone(),
+                sni: sni.clone(),
+                skip_cert_verify: *skip_cert_verify,
+            };
+            Ok(OutboundConn::Plain(trojan::connect_over(via, &node, target).await?))
+        }
+        Proxy::Vless {
+            tls,
+            skip_cert_verify,
+            server,
+            reality_opts,
+            flow,
+            client_fingerprint,
+            alpn,
+            servername,
+            ..
+        } => {
+            let advanced = reality_opts.is_some()
+                || flow.is_some()
+                || client_fingerprint.is_some()
+                || !alpn.is_empty()
+                || servername.is_some();
+            if advanced {
+                return Ok(OutboundConn::Plain(ProxyStream::Meta(
+                    connect_vless_meta_over(proxy, target, via).await?,
+                )));
+            }
+            let base: meta_protocol::BoxStream = if *tls {
+                Box::new(tls::connect_any(via, server, *skip_cert_verify).await?)
+            } else {
+                via
+            };
+            let node = vless::VlessNode {
+                server: server.clone(),
+                port: 0,
+                uuid: match proxy {
+                    Proxy::Vless { uuid, .. } => uuid.clone(),
+                    _ => String::new(),
+                },
+                tls: *tls,
+                skip_cert_verify: *skip_cert_verify,
+            };
+            Ok(OutboundConn::Plain(vless::handshake(base, &node, target).await?))
+        }
+        Proxy::Shadowsocks { .. } | Proxy::Vmess { .. } => {
+            connect_encrypted_via(proxy, target, via).await
+        }
+        Proxy::Hysteria2 { name, .. } | Proxy::Tuic { name, .. } | Proxy::Wireguard { name, .. } => {
+            anyhow::bail!(
+                "relay: {name} is UDP/QUIC based and cannot be chained over a TCP stream (use it as the first hop)"
+            )
+        }
+        Proxy::Dns { .. } => anyhow::bail!("relay: dns outbound cannot be a relay hop"),
+        Proxy::Unsupported { name, kind } => {
+            anyhow::bail!("unsupported proxy protocol: {name} ({kind})")
+        }
+    }
+}
+
+/// SS / SS2022 / VMess 在已有流上建加密隧道。
+async fn connect_encrypted_via(
+    proxy: &Proxy,
+    target: &Target,
+    via: meta_protocol::BoxStream,
+) -> anyhow::Result<OutboundConn> {
+    match proxy {
+        Proxy::Shadowsocks {
+            server,
+            port,
+            cipher,
+            password,
+            ..
+        } => {
+            if let Some(method) = ss2022::Ss2022Method::from_name(cipher) {
+                let psk_list = ss2022::decode_master_keys(password, method.salt_len)?;
+                let master_key = psk_list
+                    .last()
+                    .cloned()
+                    .ok_or_else(|| anyhow::anyhow!("ss2022 empty password"))?;
+                let node = ss2022::Ss2022Node {
+                    server: server.clone(),
+                    port: *port,
+                    method,
+                    master_key,
+                    psk_list,
+                };
+                return Ok(OutboundConn::Shadowsocks2022(
+                    ss2022::Ss2022Conn::connect_over(via, &node, target).await?,
+                ));
+            }
+            let cipher_kind = crypto::CipherKind::from_name(cipher)
+                .ok_or_else(|| anyhow::anyhow!("unsupported ss cipher: {cipher}"))?;
+            let node = shadowsocks::SsNode {
+                server: server.clone(),
+                port: *port,
+                cipher: cipher_kind,
+                password: password.clone(),
+            };
+            Ok(OutboundConn::Shadowsocks(
+                shadowsocks::SsConn::connect_over(via, &node, target).await?,
+            ))
+        }
+        Proxy::Vmess {
+            server,
+            port,
+            uuid,
+            security,
+            tls,
+            skip_cert_verify,
+            network,
+            ws_opts,
+            ..
+        } => {
+            let node = vmess::VmessNode {
+                server: server.clone(),
+                port: *port,
+                uuid: uuid.clone(),
+                security: vmess::VmessSecurity::from_name(security),
+                tls: *tls,
+                skip_cert_verify: *skip_cert_verify,
+                network: network.clone().unwrap_or_else(|| "tcp".to_string()),
+                ws_opts: ws_opts.as_ref().map(|o| o.to_meta()).unwrap_or_default(),
+            };
+            Ok(OutboundConn::Vmess(
+                vmess::VmessConn::connect_over(via, &node, target).await?,
+            ))
+        }
+        _ => anyhow::bail!("not an encrypted outbound"),
     }
 }
 
@@ -325,7 +617,10 @@ pub async fn connect_outbound(proxy: &Proxy, target: &Target) -> anyhow::Result<
         } => {
             if let Some(method) = ss2022::Ss2022Method::from_name(cipher) {
                 let psk_list = ss2022::decode_master_keys(password, method.salt_len)?;
-                let master_key = psk_list.last().unwrap().clone();
+                let master_key = psk_list
+                    .last()
+                    .cloned()
+                    .ok_or_else(|| anyhow::anyhow!("ss2022 empty password"))?;
                 let node = ss2022::Ss2022Node {
                     server: server.clone(),
                     port: *port,

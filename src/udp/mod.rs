@@ -127,9 +127,12 @@ impl UdpSessions {
                     upstream,
                 },
             );
-            match &map.get(&key).unwrap().upstream {
-                Upstream::Direct { upstream, dest } => (Some((upstream.clone(), *dest)), None),
-                Upstream::Proxied { tx } => (None, Some(tx.clone())),
+            match map.get(&key).map(|s| &s.upstream) {
+                Some(Upstream::Direct { upstream, dest }) => {
+                    (Some((upstream.clone(), *dest)), None)
+                }
+                Some(Upstream::Proxied { tx }) => (None, Some(tx.clone())),
+                None => (None, None),
             }
         };
         if let Some((upstream, dest)) = direct {

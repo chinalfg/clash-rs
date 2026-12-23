@@ -453,7 +453,25 @@ async fn bridge(
     mut from_stack: mpsc::Receiver<ToBridge>,
     to_stack: mpsc::Sender<FromBridge>,
 ) {
-    let conn = match core.connect_target(&target, Some(src_ip)).await {
+    // IP 直连时先等首包嗅探域名（缓冲首包，连接后原样转发，不丢字节）。
+    let mut meta = crate::core::ConnMeta {
+        src_ip: Some(src_ip),
+        ..Default::default()
+    };
+    let mut buffered: Vec<u8> = Vec::new();
+    if let Some(proto) = core.sniff_protocol(&target) {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(300);
+        while meta.sniffed_host.is_none() && buffered.len() < 4096 {
+            match tokio::time::timeout_at(deadline, from_stack.recv()).await {
+                Ok(Some(ToBridge::Data(d))) => {
+                    buffered.extend_from_slice(&d);
+                    meta.sniffed_host = crate::sniffer::sniff_domain(proto, &buffered);
+                }
+                Ok(Some(ToBridge::Eof)) | Ok(None) | Err(_) => break,
+            }
+        }
+    }
+    let conn = match core.connect_target_meta(&target, &meta).await {
         Ok(c) => c,
         Err(e) => {
             tracing::debug!("TUN TCP connect {}:{} failed: {e:#}", target.host, target.port);
@@ -468,6 +486,10 @@ async fn bridge(
         let _ = to_stack_relay.send(FromBridge::Close).await;
     });
 
+    if !buffered.is_empty() && bridge_io.write_all(&buffered).await.is_err() {
+        relay.abort();
+        return;
+    }
     let mut buf = vec![0u8; 8192];
     loop {
         tokio::select! {

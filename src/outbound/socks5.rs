@@ -13,7 +13,15 @@ pub struct Socks5Node {
 }
 
 pub async fn connect(node: &Socks5Node, target: &Target) -> anyhow::Result<TcpStream> {
-    let mut s = TcpStream::connect((node.server.as_str(), node.port)).await?;
+    let s = TcpStream::connect((node.server.as_str(), node.port)).await?;
+    handshake(s, node, target).await
+}
+
+/// 在已有流上做 SOCKS5 握手（relay 链式转发用）。
+pub async fn handshake<S>(mut s: S, node: &Socks5Node, target: &Target) -> anyhow::Result<S>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
 
     // 认证方法协商。
     if node.username.is_some() {

@@ -119,8 +119,115 @@ async fn serve_one(
         body.truncate(content_len);
     }
 
+    // 流式接口（/traffic /logs /memory）：逐行 JSON + flush，直到客户端断开。
+    let (path_only, query) = path.split_once('?').unwrap_or((path.as_str(), ""));
+    if method == "GET" && matches!(path_only, "/traffic" | "/logs" | "/memory") {
+        return serve_stream(stream, path_only, query, core).await;
+    }
+
     let (status, resp) = route(&method, &path, &body, core).await;
     write_response(stream, status, resp).await
+}
+
+/// 流式接口：HTTP chunked 之外最简单兼容的做法——无 Content-Length，
+/// 每秒/每条写一行 JSON 并 flush，客户端断开即结束（mihomo 面板按行解析）。
+async fn serve_stream(
+    stream: &mut tokio::net::TcpStream,
+    path: &str,
+    query: &str,
+    core: &Arc<Core>,
+) -> anyhow::Result<()> {
+    stream
+        .write_all(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n",
+        )
+        .await?;
+    stream.flush().await?;
+    match path {
+        "/traffic" => {
+            let (mut last_up, mut last_down, _) = crate::core::TRAFFIC.totals();
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                let (up, down, _) = crate::core::TRAFFIC.totals();
+                let line = json!({
+                    "up": up.saturating_sub(last_up),
+                    "down": down.saturating_sub(last_down),
+                    "upTotal": up,
+                    "downTotal": down,
+                });
+                last_up = up;
+                last_down = down;
+                if !write_line(stream, &line).await {
+                    break;
+                }
+            }
+        }
+        "/memory" => loop {
+            let line = json!({ "inuse": memory_inuse(), "oslimit": 0 });
+            if !write_line(stream, &line).await {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        },
+        "/logs" => {
+            let level = query_param(query, "level").unwrap_or_else(|| "info".to_string());
+            let min = crate::logs::level_rank(&level);
+            for line in crate::logs::recent(&level) {
+                if !write_line(stream, &json!({"type": line.level, "payload": line.payload}))
+                    .await
+                {
+                    return Ok(());
+                }
+            }
+            let mut rx = crate::logs::subscribe();
+            loop {
+                match rx.recv().await {
+                    Ok(line) => {
+                        if crate::logs::level_rank(&line.level) < min {
+                            continue;
+                        }
+                        if !write_line(
+                            stream,
+                            &json!({"type": line.level, "payload": line.payload}),
+                        )
+                        .await
+                        {
+                            break;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(_) => break,
+                }
+            }
+        }
+        _ => {}
+    }
+    let _ = core;
+    Ok(())
+}
+
+async fn write_line(stream: &mut tokio::net::TcpStream, value: &Value) -> bool {
+    let mut line = serde_json::to_vec(value).unwrap_or_else(|_| b"{}".to_vec());
+    line.push(b'\n');
+    stream.write_all(&line).await.is_ok() && stream.flush().await.is_ok()
+}
+
+/// 进程常驻内存（字节）；非 Linux 平台返回 0。
+fn memory_inuse() -> u64 {
+    if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("VmRSS:") {
+                if let Some(kb) = rest
+                    .trim()
+                    .strip_suffix("kB")
+                    .and_then(|v| v.trim().parse::<u64>().ok())
+                {
+                    return kb * 1024;
+                }
+            }
+        }
+    }
+    0
 }
 
 async fn write_response(
@@ -174,7 +281,7 @@ async fn route(method: &str, raw_path: &str, body: &[u8], core: &Arc<Core>) -> (
         ("DELETE", "/connections") => (204, json!({})),
         ("GET", "/proxies") => (200, core.proxies_json()),
         ("GET", "/rules") => (200, core.rules_json()),
-        ("GET", "/providers/proxies") => (200, json!({"providers": {}})),
+        ("GET", "/providers/proxies") => (200, core.providers_json()),
         ("GET", "") => (200, json!({"hello": "dance-rs"})),
         ("GET", p) if p.starts_with("/proxies/") && p.ends_with("/delay") => {
             let name = &p["/proxies/".len()..p.len() - "/delay".len()];
@@ -188,6 +295,7 @@ async fn route(method: &str, raw_path: &str, body: &[u8], core: &Arc<Core>) -> (
             let url = query_param(query, "url")
                 .unwrap_or_else(|| "https://www.gstatic.com/generate_204".to_string());
             let delay = probe_proxy(&proxy, &url, std::time::Duration::from_millis(timeout_ms)).await;
+            core.health.record(name, delay);
             (200, json!({"delay": delay}))
         }
         ("POST", p) | ("PUT", p) if p.starts_with("/proxies/") => {
@@ -295,7 +403,7 @@ fn parse_probe_url(url: &str) -> anyhow::Result<(bool, String, u16, String)> {
 }
 
 /// 通过指定出站请求一次探测 URL，成功返回毫秒延迟，失败返回 0。
-async fn probe_proxy(proxy: &crate::config::Proxy, url: &str, timeout: std::time::Duration) -> u64 {
+pub async fn probe_proxy(proxy: &crate::config::Proxy, url: &str, timeout: std::time::Duration) -> u64 {
     match tokio::time::timeout(timeout, probe_inner(proxy, url)).await {
         Ok(Ok(ms)) => ms,
         _ => 0,
@@ -374,6 +482,26 @@ mod tests {
         let (tls, host, port, path) = parse_probe_url("http://example.com:8080/ping?x=1").unwrap();
         assert!(!tls);
         assert_eq!((host.as_str(), port, path.as_str()), ("example.com", 8080, "/ping?x=1"));
+    }
+
+    #[tokio::test]
+    async fn controller_routes_exist() {
+        let cfg = crate::config::Config::from_str(
+            "proxies:\n  - { name: A, type: ss, server: 1.1.1.1, port: 8388, cipher: aes-256-gcm, password: p }\nproxy-groups:\n  - { name: G, type: load-balance, proxies: [A] }\nrules:\n  - MATCH,G\n",
+        )
+        .unwrap();
+        let core = Arc::new(Core::new(cfg, None));
+        let (status, body) = route("GET", "/providers/proxies", b"", &core).await;
+        assert_eq!(status, 200);
+        let providers = body.get("providers").unwrap();
+        assert!(providers.get("default").is_some());
+        let (status, body) = route("GET", "/proxies", b"", &core).await;
+        assert_eq!(status, 200);
+        assert_eq!(body["proxies"]["G"]["type"], "LoadBalance");
+        let (status, _) = route("GET", "/version", b"", &core).await;
+        assert_eq!(status, 200);
+        // 流式接口不在 route() 里（serve_one 拦截），这里确认 memory 读取不 panic。
+        let _ = memory_inuse();
     }
 
     #[test]

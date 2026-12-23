@@ -10,10 +10,12 @@ pub mod controller;
 pub mod core;
 pub mod dns;
 pub mod inbound;
+pub mod logs;
 pub mod net;
 pub mod outbound;
 pub mod proxy;
 pub mod router;
+pub mod sniffer;
 pub mod tun;
 pub mod udp;
 
@@ -109,6 +111,7 @@ pub fn start_file_blocking(path: &str) -> anyhow::Result<()> {
 
 /// 独立进程模式（App 外部内核契约）：从配置启动 mixed 入站、控制接口与 TUN fd。
 pub fn run_standalone(yaml: &str) -> anyhow::Result<()> {
+    logs::init_tracing();
     let cfg = config::Config::from_str(yaml)?;
     let mixed_port = cfg.mixed_port;
     let bind_host = if cfg.allow_lan { "0.0.0.0" } else { "127.0.0.1" };
@@ -132,6 +135,10 @@ pub fn run_standalone(yaml: &str) -> anyhow::Result<()> {
             None
         };
         let core = Arc::new(core::Core::new(cfg, dns_state));
+        if let Some(state) = &core.dns_state {
+            state.set_core(Arc::downgrade(&core));
+        }
+        core.spawn_health_checks();
         let (shutdown, rx) = watch::channel(false);
 
         let listener = bind_listener(bind_host, mixed_port, ipv6).await?;
@@ -161,6 +168,7 @@ pub fn run_standalone(yaml: &str) -> anyhow::Result<()> {
 }
 
 fn start_inner(yaml: &str) -> anyhow::Result<u16> {
+    logs::init_tracing();
     stop_inner();
 
     let cfg = config::Config::from_str(yaml)?;
@@ -181,12 +189,16 @@ fn start_inner(yaml: &str) -> anyhow::Result<u16> {
         None
     };
     let core = Arc::new(core::Core::new(cfg, dns_state));
+    if let Some(state) = &core.dns_state {
+        state.set_core(Arc::downgrade(&core));
+    }
 
     let (shutdown, rx) = watch::channel(false);
     let rt_clone = rt.clone();
     let core_clone = core.clone();
     let thread = std::thread::spawn(move || {
         rt_clone.block_on(async move {
+            core_clone.spawn_health_checks();
             let listener = match bind_listener(bind_host, port, ipv6).await {
                 Ok(l) => l,
                 Err(e) => {
@@ -201,7 +213,7 @@ fn start_inner(yaml: &str) -> anyhow::Result<u16> {
         });
     });
 
-    *STATE.lock().unwrap() = Some(RuntimeState {
+    *STATE.lock().unwrap_or_else(|e| e.into_inner()) = Some(RuntimeState {
         shutdown,
         tun_shutdown: None,
         rt,
@@ -212,7 +224,7 @@ fn start_inner(yaml: &str) -> anyhow::Result<u16> {
 }
 
 fn attach_tun_inner(fd: i32) -> anyhow::Result<()> {
-    let mut guard = STATE.lock().unwrap();
+    let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let state = guard
         .as_mut()
         .ok_or_else(|| anyhow::anyhow!("core not running"))?;
@@ -225,7 +237,7 @@ fn attach_tun_inner(fd: i32) -> anyhow::Result<()> {
 }
 
 fn stop_inner() {
-    if let Some(state) = STATE.lock().unwrap().take() {
+    if let Some(state) = STATE.lock().unwrap_or_else(|e| e.into_inner()).take() {
         let _ = state.shutdown.send(true);
         if let Some(tun_tx) = state.tun_shutdown {
             let _ = tun_tx.send(true);
@@ -255,6 +267,10 @@ fn run_blocking(cfg: config::Config) -> anyhow::Result<()> {
         let listener = bind_listener(bind_host, port, ipv6).await?;
         tracing::info!("dance-rs listening on {bind_host}:{port} (mode={mode}, ipv6={ipv6})");
         let core = Arc::new(core::Core::new(cfg, dns_state));
+        if let Some(state) = &core.dns_state {
+            state.set_core(Arc::downgrade(&core));
+        }
+        core.spawn_health_checks();
         inbound::serve(listener, core).await
     })
 }

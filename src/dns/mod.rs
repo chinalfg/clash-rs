@@ -36,6 +36,54 @@ pub struct DnsConfig {
     /// 不分配 fake-ip 的域名后缀（如国内域名直连解析）。
     #[serde(alias = "fake-ip-filter")]
     pub fake_ip_filter: Vec<String>,
+    /// 按域名后缀指定上游：`"+.example.com": ["https://dns.example/dns-query"]`。
+    /// 值兼容单个字符串或字符串列表；键兼容 `+.x` / `.x` / `x` 三种后缀写法。
+    #[serde(alias = "nameserver-policy", default)]
+    pub nameserver_policy: HashMap<String, PolicyServers>,
+    /// DNS 查询本身按路由规则选出站（直连或经代理组转发到上游）。
+    #[serde(alias = "respect-rules", default)]
+    pub respect_rules: bool,
+}
+
+/// nameserver-policy 的值：单个上游或上游列表。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum PolicyServers {
+    One(String),
+    Many(Vec<String>),
+}
+
+impl PolicyServers {
+    pub fn list(&self) -> Vec<String> {
+        match self {
+            PolicyServers::One(s) => vec![s.clone()],
+            PolicyServers::Many(v) => v.clone(),
+        }
+    }
+}
+
+impl DnsConfig {
+    /// 按 nameserver-policy 为域名选上游（最长后缀匹配）；无命中返回 None。
+    pub fn policy_servers(&self, domain: &str) -> Option<Vec<String>> {
+        let d = domain.trim_end_matches('.').to_ascii_lowercase();
+        let mut best: Option<(usize, Vec<String>)> = None;
+        for (pattern, servers) in &self.nameserver_policy {
+            let pat = pattern
+                .trim()
+                .trim_start_matches("+.")
+                .trim_start_matches('.')
+                .to_ascii_lowercase();
+            if pat.is_empty() {
+                continue;
+            }
+            if d == pat || d.ends_with(&format!(".{pat}")) {
+                if best.as_ref().map(|(len, _)| pat.len() > *len).unwrap_or(true) {
+                    best = Some((pat.len(), servers.list()));
+                }
+            }
+        }
+        best.map(|(_, servers)| servers)
+    }
 }
 
 impl Default for DnsConfig {
@@ -50,6 +98,8 @@ impl Default for DnsConfig {
             fake_ip_range: "198.18.0.1/16".to_string(),
             fake_ip_range6: "fc00::1/18".to_string(),
             fake_ip_filter: Vec::new(),
+            nameserver_policy: HashMap::new(),
+            respect_rules: false,
         }
     }
 }
@@ -66,6 +116,8 @@ pub struct DnsState {
     v6_next: Mutex<u128>,
     v6_ip_to_domain: Mutex<HashMap<Ipv6Addr, String>>,
     v6_domain_to_ip: Mutex<HashMap<String, Ipv6Addr>>,
+    /// respect-rules 时回查路由的 Core 弱引用（避免循环引用）。
+    core: Mutex<Option<std::sync::Weak<crate::core::Core>>>,
 }
 
 impl DnsState {
@@ -82,7 +134,22 @@ impl DnsState {
             v6_next: Mutex::new(v6_base),
             v6_ip_to_domain: Mutex::new(HashMap::new()),
             v6_domain_to_ip: Mutex::new(HashMap::new()),
+            core: Mutex::new(None),
         }
+    }
+
+    /// 注入 Core 弱引用（respect-rules 路由查询用）。
+    pub fn set_core(&self, core: std::sync::Weak<crate::core::Core>) {
+        if let Ok(mut guard) = self.core.lock() {
+            *guard = Some(core);
+        }
+    }
+
+    fn core(&self) -> Option<Arc<crate::core::Core>> {
+        self.core
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().and_then(|w| w.upgrade()))
     }
 
     /// 处理一个 DNS 查询报文（TUN DNS 劫持与内置监听共用）。
@@ -93,24 +160,24 @@ impl DnsState {
     /// 为域名分配（或复用）一个 IPv6 fake-ip。
     pub fn allocate_v6(&self, domain: &str) -> Ipv6Addr {
         let key = domain.to_ascii_lowercase();
-        if let Some(ip) = self.v6_domain_to_ip.lock().unwrap().get(&key) {
+        if let Some(ip) = lock(&self.v6_domain_to_ip).get(&key) {
             return *ip;
         }
         let ip = {
-            let mut next = self.v6_next.lock().unwrap();
+            let mut next = lock(&self.v6_next);
             let ip = Ipv6Addr::from(*next);
             *next = next.wrapping_add(1);
             ip
         };
-        self.v6_ip_to_domain.lock().unwrap().insert(ip, key.clone());
-        self.v6_domain_to_ip.lock().unwrap().insert(key, ip);
+        lock(&self.v6_ip_to_domain).insert(ip, key.clone());
+        lock(&self.v6_domain_to_ip).insert(key, ip);
         ip
     }
 
     /// 为域名分配（或复用）一个 fake-ip。
     pub fn allocate(&self, domain: &str) -> Ipv4Addr {
         let key = domain.to_ascii_lowercase();
-        if let Some(ip) = self.domain_to_ip.lock().unwrap().get(&key) {
+        if let Some(ip) = lock(&self.domain_to_ip).get(&key) {
             return *ip;
         }
         let n = self.next_ip.fetch_add(1, Ordering::Relaxed);
@@ -120,16 +187,16 @@ impl DnsState {
         } else {
             n
         });
-        self.ip_to_domain.lock().unwrap().insert(ip, key.clone());
-        self.domain_to_ip.lock().unwrap().insert(key, ip);
+        lock(&self.ip_to_domain).insert(ip, key.clone());
+        lock(&self.domain_to_ip).insert(key, ip);
         ip
     }
 
     /// 将 fake-ip 还原为域名。
     pub fn resolve_fake(&self, ip: IpAddr) -> Option<String> {
         match ip {
-            IpAddr::V4(v4) => self.ip_to_domain.lock().unwrap().get(&v4).cloned(),
-            IpAddr::V6(v6) => self.v6_ip_to_domain.lock().unwrap().get(&v6).cloned(),
+            IpAddr::V4(v4) => lock(&self.ip_to_domain).get(&v4).cloned(),
+            IpAddr::V6(v6) => lock(&self.v6_ip_to_domain).get(&v6).cloned(),
         }
     }
 
@@ -144,6 +211,11 @@ impl DnsState {
             }
         }
     }
+}
+
+/// 锁中毒时恢复内部数据继续用，避免 DNS 线程连环 panic。
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 fn parse_range6(s: &str) -> Option<(u128, u128)> {
@@ -272,12 +344,14 @@ async fn handle_query(
         }
     }
 
-    // 转发到上游 DNS，解析应答中的 A/AAAA 记录。
-    let upstream = query_upstream(query, &cfg.nameserver).await;
+    // 转发到上游 DNS：nameserver-policy 优先，其次 nameserver，失败退 fallback。
+    let policy = cfg.policy_servers(&qname);
+    let primary: &[String] = policy.as_deref().unwrap_or(&cfg.nameserver);
+    let upstream = query_upstream_routed(query, &qname, primary, cfg, state).await;
     let answer = match upstream {
         Some(resp) => extract_answer_ip(&resp, qtype),
-        None if !cfg.fallback.is_empty() => {
-            match query_upstream(query, &cfg.fallback).await {
+        None if policy.is_none() && !cfg.fallback.is_empty() => {
+            match query_upstream_routed(query, &qname, &cfg.fallback, cfg, state).await {
                 Some(resp) => extract_answer_ip(&resp, qtype),
                 None => None,
             }
@@ -287,28 +361,220 @@ async fn handle_query(
     Ok(build_response(txid, &query[12..question_end], qtype, qclass, answer))
 }
 
+/// 按 respect-rules 决定直连查询还是经代理组转发到上游。
+async fn query_upstream_routed(
+    query: &[u8],
+    qname: &str,
+    servers: &[String],
+    cfg: &DnsConfig,
+    state: &DnsState,
+) -> Option<Vec<u8>> {
+    if cfg.respect_rules {
+        if let Some(core) = state.core() {
+            let target = crate::outbound::Target {
+                host: qname.to_string(),
+                port: 53,
+            };
+            let meta = crate::core::ConnMeta::default();
+            if let Ok(resolved) = core.select_resolved(&target, &meta).await {
+                let is_direct = matches!(
+                    resolved.representative(),
+                    Some(crate::config::Proxy::Direct { .. })
+                );
+                if !is_direct {
+                    // 经代理组把 DNS 查询转发到上游（TCP/DoT/DoH 均可）。
+                    for server in servers {
+                        if let Some(resp) =
+                            query_via_proxy(query, server, &core, &resolved).await
+                        {
+                            return Some(resp);
+                        }
+                    }
+                    return None;
+                }
+            }
+        }
+    }
+    query_upstream(query, servers).await
+}
+
+/// 经代理出站查询上游 DNS：plain/tls 走 DNS-over-TCP，https 走 DoH POST。
+async fn query_via_proxy(
+    query: &[u8],
+    server: &str,
+    core: &Arc<crate::core::Core>,
+    resolved: &crate::proxy::Resolved,
+) -> Option<Vec<u8>> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let (host, port, kind) = parse_upstream(server)?;
+    let target = crate::outbound::Target {
+        host: host.clone(),
+        port,
+    };
+    let conn = core.connect_via_resolved(resolved, &target).await.ok()?;
+    let mut stream = conn.into_boxed_stream();
+    let fut = async {
+        match kind {
+            UpstreamKind::Doh { path } => {
+                let mut tls = crate::outbound::tls::connect_any(stream, &host, false)
+                    .await
+                    .ok()?;
+                let req = format!(
+                    "POST {path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/dns-message\r\nAccept: application/dns-message\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    query.len()
+                );
+                tls.write_all(req.as_bytes()).await.ok()?;
+                tls.write_all(query).await.ok()?;
+                let mut raw = Vec::new();
+                tls.read_to_end(&mut raw).await.ok()?;
+                let split = raw.windows(4).position(|w| w == b"\r\n\r\n")? + 4;
+                let body = &raw[split..];
+                // chunked 传输时粗略解码；Content-Length 时 body 即报文。
+                decode_http_body(&raw[..split], body)
+            }
+            UpstreamKind::Dot => {
+                let mut tls = crate::outbound::tls::connect_any(stream, &host, false)
+                    .await
+                    .ok()?;
+                write_dns_tcp(&mut tls, query).await?;
+                read_dns_tcp(&mut tls).await
+            }
+            UpstreamKind::Udp => {
+                write_dns_tcp(&mut stream, query).await?;
+                read_dns_tcp(&mut stream).await
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), fut)
+        .await
+        .ok()
+        .flatten()
+}
+
+async fn write_dns_tcp<S>(stream: &mut S, query: &[u8]) -> Option<()>
+where
+    S: tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::AsyncWriteExt;
+    stream
+        .write_all(&(query.len() as u16).to_be_bytes())
+        .await
+        .ok()?;
+    stream.write_all(query).await.ok()?;
+    stream.flush().await.ok()
+}
+
+async fn read_dns_tcp<S>(stream: &mut S) -> Option<Vec<u8>>
+where
+    S: tokio::io::AsyncRead + Unpin,
+{
+    use tokio::io::AsyncReadExt;
+    let mut len_buf = [0u8; 2];
+    stream.read_exact(&mut len_buf).await.ok()?;
+    let len = u16::from_be_bytes(len_buf) as usize;
+    if len < 12 || len > 65535 {
+        return None;
+    }
+    let mut resp = vec![0u8; len];
+    stream.read_exact(&mut resp).await.ok()?;
+    Some(resp)
+}
+
+fn decode_http_body(head: &[u8], body: &[u8]) -> Option<Vec<u8>> {
+    let head_text = String::from_utf8_lossy(head).to_ascii_lowercase();
+    if !head_text.contains(" 200") {
+        return None;
+    }
+    if head_text.contains("transfer-encoding: chunked") {
+        let mut out = Vec::new();
+        let mut rest = body;
+        loop {
+            let line_end = rest.windows(2).position(|w| w == b"\r\n")?;
+            let size = usize::from_str_radix(
+                String::from_utf8_lossy(&rest[..line_end]).trim(),
+                16,
+            )
+            .ok()?;
+            rest = &rest[line_end + 2..];
+            if size == 0 {
+                break;
+            }
+            if rest.len() < size {
+                return None;
+            }
+            out.extend_from_slice(&rest[..size]);
+            rest = &rest[size..];
+            if rest.starts_with(b"\r\n") {
+                rest = &rest[2..];
+            }
+        }
+        return Some(out);
+    }
+    Some(body.to_vec())
+}
+
+#[derive(Debug, PartialEq)]
+enum UpstreamKind {
+    Udp,
+    Dot,
+    Doh { path: String },
+}
+
+/// 解析上游写法：`1.1.1.1` / `1.1.1.1:53` / `tls://dns.google` / `https://dns.google/dns-query`。
+fn parse_upstream(server: &str) -> Option<(String, u16, UpstreamKind)> {
+    let s = server.trim();
+    if let Some(rest) = s.strip_prefix("https://") {
+        let (authority, path) = match rest.split_once('/') {
+            Some((a, p)) => (a, format!("/{p}")),
+            None => (rest, "/dns-query".to_string()),
+        };
+        let (host, port) = split_host_port(authority, 443);
+        return Some((host, port, UpstreamKind::Doh { path }));
+    }
+    if let Some(rest) = s.strip_prefix("tls://") {
+        let authority = rest.split('/').next().unwrap_or(rest);
+        let (host, port) = split_host_port(authority, 853);
+        return Some((host, port, UpstreamKind::Dot));
+    }
+    let plain = s.strip_prefix("udp://").unwrap_or(s);
+    let (host, port) = split_host_port(plain, 53);
+    Some((host, port, UpstreamKind::Udp))
+}
+
+fn split_host_port(authority: &str, default_port: u16) -> (String, u16) {
+    if let Some(rest) = authority.strip_prefix('[') {
+        if let Some((host, tail)) = rest.split_once(']') {
+            let port = tail
+                .strip_prefix(':')
+                .and_then(|p| p.parse().ok())
+                .unwrap_or(default_port);
+            return (host.to_string(), port);
+        }
+    }
+    match authority.rsplit_once(':') {
+        Some((host, p)) => match p.parse::<u16>() {
+            Ok(port) => (host.to_string(), port),
+            Err(_) => (authority.to_string(), default_port),
+        },
+        None => (authority.to_string(), default_port),
+    }
+}
+
 async fn query_upstream(query: &[u8], servers: &[String]) -> Option<Vec<u8>> {
     let txid = u16::from_be_bytes([query[0], query[1]]).wrapping_add(1);
     let mut out = query.to_vec();
     out[0..2].copy_from_slice(&txid.to_be_bytes());
     for s in servers {
-        let addr = match resolve_server(s).await {
-            Some(a) => a,
-            None => continue,
+        let resp = match parse_upstream(s) {
+            Some((host, port, UpstreamKind::Doh { path })) => {
+                query_doh(&out, &host, port, &path).await
+            }
+            Some((host, port, UpstreamKind::Dot)) => query_dot(&out, &host, port).await,
+            _ => query_udp(&out, s).await,
         };
-        // 按上游地址族绑定 UDP socket，IPv6 DNS 服务器也能用。
-        let send = match bind_udp_for(addr).await {
-            Ok(s) => s,
-            Err(_) => continue,
-        };
-        let mut buf = vec![0u8; 4096];
-        if send.send_to(&out, addr).await.is_err() {
-            continue;
-        }
-        let recv = tokio::time::timeout(Duration::from_secs(2), send.recv_from(&mut buf)).await;
-        if let Ok(Ok((n, _))) = recv {
-            if n >= 12 {
-                let mut resp = buf[..n].to_vec();
+        if let Some(mut resp) = resp {
+            if resp.len() >= 12 {
                 resp[0] = query[0];
                 resp[1] = query[1];
                 return Some(resp);
@@ -316,6 +582,83 @@ async fn query_upstream(query: &[u8], servers: &[String]) -> Option<Vec<u8>> {
         }
     }
     None
+}
+
+async fn query_udp(out: &[u8], server: &str) -> Option<Vec<u8>> {
+    let addr = resolve_server(server).await?;
+    // 按上游地址族绑定 UDP socket，IPv6 DNS 服务器也能用。
+    let send = bind_udp_for(addr).await.ok()?;
+    let mut buf = vec![0u8; 4096];
+    send.send_to(out, addr).await.ok()?;
+    let recv = tokio::time::timeout(Duration::from_secs(2), send.recv_from(&mut buf)).await;
+    match recv {
+        Ok(Ok((n, _))) if n >= 12 => Some(buf[..n].to_vec()),
+        _ => None,
+    }
+}
+
+/// DoT：TLS(853) 上的 DNS-over-TCP。
+async fn query_dot(query: &[u8], host: &str, port: u16) -> Option<Vec<u8>> {
+    let fut = async {
+        let tcp = tokio::net::TcpStream::connect((host, port)).await.ok()?;
+        let mut tls = crate::outbound::tls::connect_any(tcp, host, false)
+            .await
+            .ok()?;
+        write_dns_tcp(&mut tls, query).await?;
+        read_dns_tcp(&mut tls).await
+    };
+    tokio::time::timeout(Duration::from_secs(5), fut)
+        .await
+        .ok()
+        .flatten()
+}
+
+/// DoH：RFC 8484，POST application/dns-message，失败退 GET ?dns=base64url。
+/// reqwest 是 blocking 客户端，放 spawn_blocking 避免阻塞 runtime。
+async fn query_doh(query: &[u8], host: &str, port: u16, path: &str) -> Option<Vec<u8>> {
+    let url = if port == 443 {
+        format!("https://{host}{path}")
+    } else {
+        format!("https://{host}:{port}{path}")
+    };
+    let query = query.to_vec();
+    let fut = tokio::task::spawn_blocking(move || -> Option<Vec<u8>> {
+        use base64::Engine;
+        let client = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .ok()?;
+        let resp = client
+            .post(&url)
+            .header("content-type", "application/dns-message")
+            .header("accept", "application/dns-message")
+            .body(query.clone())
+            .send()
+            .ok()?;
+        if resp.status().is_success() {
+            if let Ok(bytes) = resp.bytes() {
+                if bytes.len() >= 12 {
+                    return Some(bytes.to_vec());
+                }
+            }
+        }
+        let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&query);
+        let resp = client
+            .get(format!("{url}?dns={encoded}"))
+            .header("accept", "application/dns-message")
+            .send()
+            .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let bytes = resp.bytes().ok()?;
+        (bytes.len() >= 12).then(|| bytes.to_vec())
+    });
+    tokio::time::timeout(Duration::from_secs(8), fut)
+        .await
+        .ok()
+        .and_then(|r| r.ok())
+        .flatten()
 }
 
 async fn resolve_server(s: &str) -> Option<SocketAddr> {
@@ -555,6 +898,79 @@ mod tests {
         assert!(start.elapsed() < std::time::Duration::from_millis(200));
         assert_eq!(u16::from_be_bytes([resp[6], resp[7]]), 0); // ANCOUNT = 0
         assert_eq!(resp[3] & 0x0f, 0); // NOERROR
+    }
+
+    #[test]
+    fn nameserver_policy_longest_suffix() {
+        let cfg: DnsConfig = serde_yaml::from_str(
+            "nameserver-policy:\n  '+.example.com': ['https://dns.example/dns-query']\n  'sub.example.com': 'tls://dns.sub'\n  'cn': '223.5.5.5'\n",
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.policy_servers("www.example.com").unwrap(),
+            vec!["https://dns.example/dns-query"]
+        );
+        assert_eq!(
+            cfg.policy_servers("a.sub.example.com").unwrap(),
+            vec!["tls://dns.sub"]
+        );
+        assert_eq!(cfg.policy_servers("x.cn").unwrap(), vec!["223.5.5.5"]);
+        assert!(cfg.policy_servers("other.org").is_none());
+    }
+
+    #[test]
+    fn upstream_kinds_parse() {
+        assert_eq!(
+            parse_upstream("https://dns.google/dns-query"),
+            Some((
+                "dns.google".into(),
+                443,
+                UpstreamKind::Doh {
+                    path: "/dns-query".into()
+                }
+            ))
+        );
+        assert_eq!(
+            parse_upstream("tls://1.1.1.1"),
+            Some(("1.1.1.1".into(), 853, UpstreamKind::Dot))
+        );
+        assert_eq!(
+            parse_upstream("223.5.5.5"),
+            Some(("223.5.5.5".into(), 53, UpstreamKind::Udp))
+        );
+    }
+
+    /// 真实网络冒烟（手动跑：cargo test -- --ignored doh_dot_live）。
+    #[tokio::test]
+    #[ignore]
+    async fn doh_dot_live() {
+        let mut q = Vec::new();
+        q.extend_from_slice(&[0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0]);
+        for label in ["example", "com"] {
+            q.push(label.len() as u8);
+            q.extend_from_slice(label.as_bytes());
+        }
+        q.push(0);
+        q.extend_from_slice(&1u16.to_be_bytes());
+        q.extend_from_slice(&1u16.to_be_bytes());
+        let resp = query_doh(&q, "dns.google", 443, "/dns-query")
+            .await
+            .expect("doh response");
+        assert!(extract_answer_ip(&resp, 1).is_some(), "doh answer ip");
+        let resp = query_dot(&q, "1.1.1.1", 853).await.expect("dot response");
+        assert!(extract_answer_ip(&resp, 1).is_some(), "dot answer ip");
+    }
+
+    #[test]
+    fn http_body_decode() {
+        let head = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n";
+        assert_eq!(decode_http_body(head, b"abcd").unwrap(), b"abcd");
+        let head = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+        assert_eq!(
+            decode_http_body(head, b"2\r\nab\r\n2\r\ncd\r\n0\r\n\r\n").unwrap(),
+            b"abcd"
+        );
+        assert!(decode_http_body(b"HTTP/1.1 500 Err\r\n\r\n", b"x").is_none());
     }
 
     #[test]

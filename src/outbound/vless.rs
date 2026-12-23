@@ -19,7 +19,15 @@ pub struct VlessNode {
 
 /// 建立 VLESS 握手并返回完成握手后的字节流。
 pub async fn connect(node: &VlessNode, target: &Target) -> anyhow::Result<ProxyStream> {
-    let mut stream = connect_server(&node.server, node.port, node.tls, node.skip_cert_verify).await?;
+    let stream = connect_server(&node.server, node.port, node.tls, node.skip_cert_verify).await?;
+    handshake(stream, node, target).await
+}
+
+/// 在已有流上做 VLESS 握手（relay 链式转发用；TLS 由调用方决定是否已叠加）。
+pub async fn handshake<S>(mut stream: S, node: &VlessNode, target: &Target) -> anyhow::Result<ProxyStream>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
     let uuid = parse_uuid(&node.uuid)?;
 
     let mut req = Vec::with_capacity(1 + 16 + 1 + 1 + 256 + 2);
@@ -32,5 +40,5 @@ pub async fn connect(node: &VlessNode, target: &Target) -> anyhow::Result<ProxyS
 
     let mut resp = [0u8; 2];
     stream.read_exact(&mut resp).await?;
-    Ok(stream)
+    Ok(ProxyStream::Boxed(Box::new(stream)))
 }

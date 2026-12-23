@@ -81,7 +81,9 @@ pub fn decode_master_keys(password: &str, salt_len: usize) -> anyhow::Result<Vec
 
 /// 兼容单密钥调用：返回客户端密钥（多用户密码的最后一个）。
 pub fn decode_master_key(password: &str, salt_len: usize) -> anyhow::Result<Vec<u8>> {
-    Ok(decode_master_keys(password, salt_len)?.pop().unwrap())
+    decode_master_keys(password, salt_len)?
+        .pop()
+        .ok_or_else(|| anyhow::anyhow!("empty ss2022 password"))
 }
 
 /// 多用户 SS2022 扩展身份头：与 sing-shadowsocks `writeExtendedIdentityHeaders` 一致，
@@ -136,14 +138,14 @@ pub struct Ss2022Node {
 }
 
 pub struct Ss2022Conn {
-    stream: TcpStream,
+    stream: meta_protocol::BoxStream,
     write_cipher: TcpCipher,
     read_cipher: TcpCipher,
 }
 
 impl Ss2022Conn {
     async fn write_chunk_with(
-        stream: &mut TcpStream,
+        stream: &mut meta_protocol::BoxStream,
         cipher: &mut TcpCipher,
         plain: &[u8],
     ) -> anyhow::Result<()> {
@@ -179,7 +181,16 @@ impl Ss2022Conn {
     }
 
     pub async fn connect(node: &Ss2022Node, target: &Target) -> anyhow::Result<Self> {
-        let mut stream = TcpStream::connect((node.server.as_str(), node.port)).await?;
+        let stream = TcpStream::connect((node.server.as_str(), node.port)).await?;
+        Self::connect_over(Box::new(stream), node, target).await
+    }
+
+    /// 在已有流上建 SS2022 隧道（relay 链式转发用）。
+    pub async fn connect_over(
+        mut stream: meta_protocol::BoxStream,
+        node: &Ss2022Node,
+        target: &Target,
+    ) -> anyhow::Result<Self> {
         let mut salt = vec![0u8; node.method.salt_len];
         rand::thread_rng().fill_bytes(&mut salt);
         stream.write_all(&salt).await?;

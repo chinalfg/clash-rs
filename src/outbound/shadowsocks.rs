@@ -29,7 +29,7 @@ struct Direction {
 
 /// 已建立、完成 SS 握手的加密隧道。
 pub struct SsConn {
-    stream: TcpStream,
+    stream: meta_protocol::BoxStream,
     cipher: CipherKind,
     enc: Direction,
     dec: Direction,
@@ -38,7 +38,16 @@ pub struct SsConn {
 impl SsConn {
     /// 连接 SS 服务器，完成握手，并请求连接 `target`。
     pub async fn connect(node: &SsNode, target: &Target) -> anyhow::Result<Self> {
-        let mut stream = TcpStream::connect((node.server.as_str(), node.port)).await?;
+        let stream = TcpStream::connect((node.server.as_str(), node.port)).await?;
+        Self::connect_over(Box::new(stream), node, target).await
+    }
+
+    /// 在已有流上建 SS 隧道（relay 链式转发用）。
+    pub async fn connect_over(
+        mut stream: meta_protocol::BoxStream,
+        node: &SsNode,
+        target: &Target,
+    ) -> anyhow::Result<Self> {
 
         let key_len = node.cipher.key_len();
         let master_key = evp_bytes_to_key(node.password.as_bytes(), key_len);
@@ -83,7 +92,7 @@ impl SsConn {
             mut dec,
         } = self;
         let (mut client_r, mut client_w) = tokio::io::split(client);
-        let (mut ss_r, mut ss_w) = stream.into_split();
+        let (mut ss_r, mut ss_w) = tokio::io::split(stream);
 
         // 客户端 -> SS：读明文，加密，写入。
         let up = async move {

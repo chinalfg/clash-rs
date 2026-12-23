@@ -43,6 +43,9 @@ pub struct Config {
     /// TUN 配置（由 App 注入 file-descriptor）。
     #[serde(default)]
     pub tun: Option<TunConfig>,
+    /// 域名嗅探配置（sniffer 段）。
+    #[serde(default)]
+    pub sniffer: SnifferConfig,
 }
 
 /// TUN 配置子集：只关心是否启用及传入的 fd。
@@ -52,6 +55,72 @@ pub struct TunConfig {
     pub enable: bool,
     #[serde(alias = "file-descriptor")]
     pub file_descriptor: Option<i32>,
+}
+
+/// 域名嗅探配置（`sniffer:` 段，Clash 语法子集）。
+///
+/// 对 IP 直连的 TCP 首包做 TLS SNI / HTTP Host 嗅探，还原域名参与规则匹配。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct SnifferConfig {
+    pub enable: bool,
+    /// 嗅探的协议与端口，如 `TLS: { ports: [443, 8443] }`；也兼容 `TLS: [443]` 简写。
+    #[serde(default)]
+    pub sniff: HashMap<String, SniffPorts>,
+    /// 是否把嗅探到的域名写回目标（默认只用于路由，拨号仍用原 IP）。
+    #[serde(alias = "override-destination", default)]
+    pub override_destination: bool,
+}
+
+impl Default for SnifferConfig {
+    fn default() -> Self {
+        Self {
+            enable: false,
+            sniff: HashMap::new(),
+            override_destination: false,
+        }
+    }
+}
+
+/// 单个协议的嗅探端口列表，兼容 `{ ports: [...] }` 与 `[...]` 两种写法。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum SniffPorts {
+    List(Vec<u16>),
+    Map {
+        #[serde(default)]
+        ports: Vec<u16>,
+    },
+}
+
+impl SnifferConfig {
+    /// 给定目标端口应嗅探的协议（"TLS" / "HTTP"）；未配置 sniff 时默认 TLS:443 + HTTP:80。
+    pub fn protocol_for(&self, port: u16) -> Option<&'static str> {
+        if !self.enable {
+            return None;
+        }
+        if self.sniff.is_empty() {
+            return match port {
+                443 => Some("TLS"),
+                80 => Some("HTTP"),
+                _ => None,
+            };
+        }
+        for (proto, ports) in &self.sniff {
+            let list = match ports {
+                SniffPorts::List(v) => v,
+                SniffPorts::Map { ports } => ports,
+            };
+            if list.contains(&port) {
+                return match proto.to_ascii_uppercase().as_str() {
+                    "TLS" => Some("TLS"),
+                    "HTTP" => Some("HTTP"),
+                    _ => None,
+                };
+            }
+        }
+        None
+    }
 }
 
 impl Default for Config {
@@ -69,6 +138,7 @@ impl Default for Config {
             external_controller: None,
             secret: None,
             tun: None,
+            sniffer: SnifferConfig::default(),
         }
     }
 }
@@ -420,6 +490,22 @@ fn default_vmess_security() -> String {
 }
 
 impl Proxy {
+    /// 节点服务器地址（relay 链式转发时前一跳的拨号目标）；DIRECT/DNS 无服务器。
+    pub fn server_addr(&self) -> Option<(String, u16)> {
+        match self {
+            Proxy::Shadowsocks { server, port, .. }
+            | Proxy::Socks5 { server, port, .. }
+            | Proxy::Http { server, port, .. }
+            | Proxy::Vmess { server, port, .. }
+            | Proxy::Vless { server, port, .. }
+            | Proxy::Trojan { server, port, .. }
+            | Proxy::Hysteria2 { server, port, .. }
+            | Proxy::Tuic { server, port, .. }
+            | Proxy::Wireguard { server, port, .. } => Some((server.clone(), *port)),
+            Proxy::Direct { .. } | Proxy::Dns { .. } | Proxy::Unsupported { .. } => None,
+        }
+    }
+
     pub fn name(&self) -> &str {
         match self {
             Proxy::Direct { name }
@@ -461,7 +547,7 @@ pub enum ProxyGroup {
         #[serde(default = "default_interval")]
         interval: u64,
     },
-    /// 主备切换。
+    /// 主备切换（按健康检查结果取首个可用成员）。
     #[serde(rename = "fallback")]
     Fallback {
         name: String,
@@ -472,6 +558,31 @@ pub enum ProxyGroup {
         #[serde(default = "default_interval")]
         interval: u64,
     },
+    /// 负载均衡（consistent-hashing / round-robin）。
+    #[serde(rename = "load-balance", alias = "loadbalance")]
+    LoadBalance {
+        name: String,
+        #[serde(default)]
+        proxies: Vec<String>,
+        #[serde(default = "default_test_url")]
+        url: String,
+        #[serde(default = "default_interval")]
+        interval: u64,
+        /// consistent-hashing（默认，按目标域名哈希）/ round-robin（轮询）。
+        #[serde(default = "default_lb_strategy")]
+        strategy: String,
+    },
+    /// 链式代理：依次经组内节点转发（前一跳连到后一跳的服务器）。
+    #[serde(rename = "relay")]
+    Relay {
+        name: String,
+        #[serde(default)]
+        proxies: Vec<String>,
+    },
+}
+
+fn default_lb_strategy() -> String {
+    "consistent-hashing".to_string()
 }
 
 fn deserialize_proxy_groups<'de, D>(deserializer: D) -> Result<Vec<ProxyGroup>, D::Error>
@@ -506,7 +617,9 @@ impl ProxyGroup {
         match self {
             ProxyGroup::Select { name, .. }
             | ProxyGroup::UrlTest { name, .. }
-            | ProxyGroup::Fallback { name, .. } => name,
+            | ProxyGroup::Fallback { name, .. }
+            | ProxyGroup::LoadBalance { name, .. }
+            | ProxyGroup::Relay { name, .. } => name,
         }
     }
 
@@ -514,7 +627,9 @@ impl ProxyGroup {
         match self {
             ProxyGroup::Select { proxies, .. }
             | ProxyGroup::UrlTest { proxies, .. }
-            | ProxyGroup::Fallback { proxies, .. } => proxies,
+            | ProxyGroup::Fallback { proxies, .. }
+            | ProxyGroup::LoadBalance { proxies, .. }
+            | ProxyGroup::Relay { proxies, .. } => proxies,
         }
     }
 }
@@ -564,7 +679,19 @@ pub enum RuleKind {
     GeoIp,
     GeoSite,
     DstPort,
+    /// 入站端口（IN-PORT）。
+    InPort,
     SrcIpCidr,
+    /// 进程名（PROCESS-NAME，连接元数据带 process 时才命中）。
+    ProcessName,
+    /// 进程路径（PROCESS-PATH）。
+    ProcessPath,
+    /// 逻辑与：AND,((规则1),(规则2)),TARGET。
+    And,
+    /// 逻辑或：OR,((规则1),(规则2)),TARGET。
+    Or,
+    /// 逻辑非：NOT,((规则)),TARGET。
+    Not,
     /// RULE-SET,<provider>,<target>。
     RuleSet,
     Match,
@@ -584,6 +711,8 @@ pub struct Rule {
     pub port: Option<u16>,
     /// 源 IP 网段（SrcIpCidr 规则使用）。
     pub src_cidr: Option<Cidr>,
+    /// 逻辑规则（AND/OR/NOT）的子规则。
+    pub sub_rules: Vec<Rule>,
 }
 
 impl Rule {
@@ -593,8 +722,12 @@ impl Rule {
             _ => None,
         };
         let port = match kind {
-            RuleKind::DstPort => payload.parse::<u16>().ok(),
+            RuleKind::DstPort | RuleKind::InPort => payload.parse::<u16>().ok(),
             _ => None,
+        };
+        let sub_rules = match kind {
+            RuleKind::And | RuleKind::Or | RuleKind::Not => parse_sub_rules(&payload),
+            _ => Vec::new(),
         };
         let src_cidr = match kind {
             RuleKind::SrcIpCidr => payload.parse::<Cidr>().ok(),
@@ -607,18 +740,70 @@ impl Rule {
             cidr,
             port,
             src_cidr,
+            sub_rules,
         }
     }
+}
+
+/// 按顶层逗号切分（括号内的逗号不切），供逻辑规则解析使用。
+pub fn split_top_level(s: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut depth = 0i32;
+    let mut cur = String::new();
+    for ch in s.chars() {
+        match ch {
+            '(' => {
+                depth += 1;
+                cur.push(ch);
+            }
+            ')' => {
+                depth -= 1;
+                cur.push(ch);
+            }
+            ',' if depth == 0 => {
+                parts.push(cur.trim().to_string());
+                cur = String::new();
+            }
+            _ => cur.push(ch),
+        }
+    }
+    if !cur.trim().is_empty() || !parts.is_empty() {
+        parts.push(cur.trim().to_string());
+    }
+    parts
+}
+
+/// 解析逻辑规则 payload：`((DOMAIN,x),(DST-PORT,443))` -> 子规则列表（可嵌套）。
+fn parse_sub_rules(payload: &str) -> Vec<Rule> {
+    let inner = payload
+        .trim()
+        .strip_prefix('(')
+        .and_then(|p| p.strip_suffix(')'))
+        .unwrap_or(payload);
+    split_top_level(inner)
+        .iter()
+        .filter_map(|part| {
+            let part = part
+                .trim()
+                .strip_prefix('(')
+                .and_then(|p| p.strip_suffix(')'))
+                .unwrap_or(part.trim());
+            part.parse::<Rule>().ok()
+        })
+        .collect()
 }
 
 impl FromStr for Rule {
     type Err = std::convert::Infallible;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let mut parts = s.split(',').map(str::trim);
-        let kind_str = parts.next().unwrap_or("").to_ascii_uppercase();
-        let second = parts.next().unwrap_or("").to_string();
-        let third = parts.next().unwrap_or("").to_string();
+        let parts = split_top_level(s);
+        let kind_str = parts
+            .first()
+            .map(|p| p.to_ascii_uppercase())
+            .unwrap_or_default();
+        let second = parts.get(1).cloned().unwrap_or_default();
+        let third = parts.get(2).cloned().unwrap_or_default();
         // 忽略 no-resolve 等附加标志。
 
         let kind = match kind_str.as_str() {
@@ -630,7 +815,13 @@ impl FromStr for Rule {
             "GEOIP" => RuleKind::GeoIp,
             "GEOSITE" => RuleKind::GeoSite,
             "DST-PORT" => RuleKind::DstPort,
+            "IN-PORT" => RuleKind::InPort,
             "SRC-IP-CIDR" => RuleKind::SrcIpCidr,
+            "PROCESS-NAME" => RuleKind::ProcessName,
+            "PROCESS-PATH" => RuleKind::ProcessPath,
+            "AND" => RuleKind::And,
+            "OR" => RuleKind::Or,
+            "NOT" => RuleKind::Not,
             "RULE-SET" => RuleKind::RuleSet,
             "MATCH" => RuleKind::Match,
             _ => RuleKind::Unknown,

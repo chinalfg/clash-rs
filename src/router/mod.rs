@@ -17,6 +17,22 @@ pub struct RouteContext<'a> {
     pub host: &'a str,
     pub port: u16,
     pub src_ip: Option<IpAddr>,
+    /// 入站端口（IN-PORT 规则使用；TUN 等无入站端口时为 None）。
+    pub in_port: Option<u16>,
+    /// 发起连接的进程名/路径（PROCESS-NAME/PATH 使用；拿不到时为 None，不命中）。
+    pub process: Option<&'a str>,
+}
+
+impl<'a> RouteContext<'a> {
+    pub fn new(host: &'a str, port: u16) -> Self {
+        Self {
+            host,
+            port,
+            src_ip: None,
+            in_port: None,
+            process: None,
+        }
+    }
 }
 
 pub struct Router {
@@ -69,7 +85,16 @@ impl Router {
     }
 }
 
-async fn rule_matches(
+fn rule_matches<'a>(
+    rule: &'a Rule,
+    host: &'a str,
+    ctx: &'a RouteContext<'a>,
+    providers: &'a Arc<rule_provider::RuleProviderStore>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
+    Box::pin(rule_matches_inner(rule, host, ctx, providers))
+}
+
+async fn rule_matches_inner(
     rule: &Rule,
     host: &str,
     ctx: &RouteContext<'_>,
@@ -112,6 +137,41 @@ async fn rule_matches(
         },
         RuleKind::GeoSite => geosite::matches(&rule.payload, host),
         RuleKind::DstPort => rule.port == Some(ctx.port),
+        RuleKind::InPort => rule.port.is_some() && rule.port == ctx.in_port,
+        RuleKind::ProcessName => match ctx.process {
+            Some(proc) => {
+                let base = proc.rsplit(['/', '\\']).next().unwrap_or(proc);
+                base.eq_ignore_ascii_case(&rule.payload)
+            }
+            None => false,
+        },
+        RuleKind::ProcessPath => match ctx.process {
+            Some(proc) => proc.eq_ignore_ascii_case(&rule.payload),
+            None => false,
+        },
+        RuleKind::And => {
+            if rule.sub_rules.is_empty() {
+                return false;
+            }
+            for sub in &rule.sub_rules {
+                if !rule_matches(sub, host, ctx, providers).await {
+                    return false;
+                }
+            }
+            true
+        }
+        RuleKind::Or => {
+            for sub in &rule.sub_rules {
+                if rule_matches(sub, host, ctx, providers).await {
+                    return true;
+                }
+            }
+            false
+        }
+        RuleKind::Not => match rule.sub_rules.first() {
+            Some(sub) => !rule_matches(sub, host, ctx, providers).await,
+            None => false,
+        },
         RuleKind::SrcIpCidr => match (ctx.src_ip, &rule.src_cidr) {
             (Some(ip), Some(cidr)) => cidr.contains(ip),
             _ => false,
@@ -119,5 +179,44 @@ async fn rule_matches(
         RuleKind::RuleSet => providers.matches(&rule.payload, ctx, host).await,
         RuleKind::Match => true,
         RuleKind::Unknown => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn logic_and_process_rules() {
+        let rules: Vec<Rule> = vec![
+            "AND,((DOMAIN-SUFFIX,example.com),(DST-PORT,443)),PROXY".parse().unwrap(),
+            "OR,((DOMAIN,a.com),(DOMAIN,b.com)),PROXY".parse().unwrap(),
+            "NOT,((DOMAIN-SUFFIX,cn)),PROXY".parse().unwrap(),
+            "PROCESS-NAME,chrome.exe,PROXY".parse().unwrap(),
+            "IN-PORT,7890,PROXY".parse().unwrap(),
+            "MATCH,DIRECT".parse().unwrap(),
+        ];
+        assert_eq!(rules[0].kind, RuleKind::And);
+        assert_eq!(rules[0].sub_rules.len(), 2);
+        let router = Router::new(rules);
+
+        let mut ctx = RouteContext::new("www.example.com", 443);
+        assert_eq!(router.route(&ctx).await, "PROXY");
+        ctx.port = 80;
+        // AND 不命中、OR 不命中、NOT 命中（非 cn 后缀）。
+        assert_eq!(router.route(&ctx).await, "PROXY");
+
+        let ctx = RouteContext::new("x.cn", 443);
+        assert_eq!(router.route(&ctx).await, "DIRECT");
+
+        let mut ctx = RouteContext::new("x.cn", 80);
+        ctx.process = Some("/usr/bin/chrome.exe");
+        assert_eq!(router.route(&ctx).await, "PROXY");
+
+        let mut ctx = RouteContext::new("x.cn", 80);
+        ctx.in_port = Some(7890);
+        assert_eq!(router.route(&ctx).await, "PROXY");
+        ctx.in_port = Some(1080);
+        assert_eq!(router.route(&ctx).await, "DIRECT");
     }
 }

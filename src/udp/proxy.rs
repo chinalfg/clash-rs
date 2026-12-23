@@ -135,7 +135,10 @@ pub async fn spawn_proxy_session(
                         }
                         let salt = &buf[..method.salt_len];
                         let mut pkt = buf[method.salt_len..n].to_vec();
-                        let sid = u64::from_le_bytes(pkt[..8].try_into().unwrap());
+                        let Some(sid_bytes) = pkt.get(..8) else { continue };
+                        let sid = u64::from_le_bytes(
+                            sid_bytes.try_into().unwrap_or([0u8; 8]),
+                        );
                         let dec = Ss2022UdpCipher::new(method.kind, &mk, sid);
                         if !dec.decrypt_packet(salt, &mut pkt) {
                             continue;

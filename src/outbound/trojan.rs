@@ -20,8 +20,16 @@ pub struct TrojanNode {
 /// 建立 Trojan 隧道并返回已完成握手的 TLS 流。
 pub async fn connect(node: &TrojanNode, target: &Target) -> anyhow::Result<ProxyStream> {
     let tcp = TcpStream::connect((node.server.as_str(), node.port)).await?;
+    connect_over(tcp, node, target).await
+}
+
+/// 在已有流上建 Trojan 隧道（relay 链式转发用）。
+pub async fn connect_over<S>(base: S, node: &TrojanNode, target: &Target) -> anyhow::Result<ProxyStream>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
     let sni = node.sni.as_deref().unwrap_or(&node.server);
-    let mut stream = tls::connect(tcp, sni, node.skip_cert_verify).await?;
+    let mut stream = tls::connect_any(base, sni, node.skip_cert_verify).await?;
 
     let mut hasher = Sha224::new();
     hasher.update(node.password.as_bytes());
@@ -39,5 +47,5 @@ pub async fn connect(node: &TrojanNode, target: &Target) -> anyhow::Result<Proxy
     head.extend_from_slice(b"\r\n");
     stream.write_all(&head).await?;
 
-    Ok(ProxyStream::Tls(stream))
+    Ok(ProxyStream::Boxed(Box::new(stream)))
 }

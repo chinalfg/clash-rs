@@ -14,7 +14,15 @@ pub struct HttpNode {
 }
 
 pub async fn connect(node: &HttpNode, target: &Target) -> anyhow::Result<TcpStream> {
-    let mut s = TcpStream::connect((node.server.as_str(), node.port)).await?;
+    let s = TcpStream::connect((node.server.as_str(), node.port)).await?;
+    handshake(s, node, target).await
+}
+
+/// 在已有流上做 HTTP CONNECT 握手（relay 链式转发用）。
+pub async fn handshake<S>(mut s: S, node: &HttpNode, target: &Target) -> anyhow::Result<S>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
 
     let mut req = format!(
         "CONNECT {}:{} HTTP/1.1\r\nHost: {}:{}\r\n",

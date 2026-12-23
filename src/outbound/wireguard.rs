@@ -297,7 +297,7 @@ async fn get_or_create(node: &WireguardNode) -> anyhow::Result<Arc<WgShared>> {
         mtu: node.mtu,
     };
     let table = TUNNELS.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(existing) = table.lock().unwrap().get(&key) {
+    if let Some(existing) = table.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
         return Ok(existing.clone());
     }
 
@@ -355,14 +355,14 @@ async fn get_or_create(node: &WireguardNode) -> anyhow::Result<Arc<WgShared>> {
         loop {
             tokio::select! {
                 _ = tick.tick() => {
-                    let mut st = bg.state.lock().unwrap();
+                    let mut st = bg.state.lock().unwrap_or_else(|e| e.into_inner());
                     st.poll();
                     st.wake_all();
                 }
                 res = sock.recv_from(&mut recv_buf) => {
                     match res {
                         Ok((n, _)) => {
-                            let mut st = bg.state.lock().unwrap();
+                            let mut st = bg.state.lock().unwrap_or_else(|e| e.into_inner());
                             st.handle_incoming(&recv_buf[..n]);
                             st.poll();
                             st.wake_all();
@@ -374,7 +374,7 @@ async fn get_or_create(node: &WireguardNode) -> anyhow::Result<Arc<WgShared>> {
         }
     });
 
-    let mut table = table.lock().unwrap();
+    let mut table = table.lock().unwrap_or_else(|e| e.into_inner());
     let entry = table.entry(key).or_insert_with(|| shared.clone());
     Ok(entry.clone())
 }
@@ -387,7 +387,7 @@ pub async fn connect(node: &WireguardNode, target: &Target) -> anyhow::Result<Wg
     };
     let shared = get_or_create(node).await?;
     let handle = {
-        let mut st = shared.state.lock().unwrap();
+        let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
         let handle = st.sockets.add(TcpSocket::new(
             tcp::SocketBuffer::new(vec![0u8; SOCKET_BUFFER]),
             tcp::SocketBuffer::new(vec![0u8; SOCKET_BUFFER]),
@@ -426,7 +426,7 @@ impl AsyncRead for WgStream {
         cx: &mut TaskContext<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        let mut st = self.shared.state.lock().unwrap();
+        let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
         st.poll();
         let sock = st.sockets.get_mut::<TcpSocket>(self.handle);
         match sock.recv_slice(buf.initialize_unfilled()) {
@@ -460,7 +460,7 @@ impl AsyncWrite for WgStream {
         cx: &mut TaskContext<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        let mut st = self.shared.state.lock().unwrap();
+        let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
         st.poll();
         let sock = st.sockets.get_mut::<TcpSocket>(self.handle);
         match sock.send_slice(buf) {
@@ -487,7 +487,7 @@ impl AsyncWrite for WgStream {
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
-        let mut st = self.shared.state.lock().unwrap();
+        let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
         st.sockets.get_mut::<TcpSocket>(self.handle).close();
         st.poll();
         st.wake_all();
@@ -516,7 +516,7 @@ pub async fn send_udp(
     };
     let shared = get_or_create(node).await?;
     let handle = {
-        let mut st = shared.state.lock().unwrap();
+        let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
         let handle = st.sockets.add(smoltcp::socket::udp::Socket::new(
             smoltcp::socket::udp::PacketBuffer::new(
                 vec![smoltcp::socket::udp::PacketMetadata::EMPTY; 8],
@@ -550,7 +550,7 @@ pub async fn send_udp(
     let result = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             tokio::time::sleep(Duration::from_millis(10)).await;
-            let mut st = shared.state.lock().unwrap();
+            let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
             st.poll();
             let sock = st.sockets.get_mut::<smoltcp::socket::udp::Socket>(handle);
             if let Ok((data, _)) = sock.recv() {

@@ -611,6 +611,8 @@ mod tests {
             host: "1.0.1.8",
             port: 443,
             src_ip: None,
+            in_port: None,
+            process: None,
         };
         let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
         assert!(rt.block_on(data.matches(&ctx, "1.0.1.8")));
@@ -618,6 +620,8 @@ mod tests {
             host: "1.0.2.8",
             port: 443,
             src_ip: None,
+            in_port: None,
+            process: None,
         };
         assert!(!rt.block_on(data.matches(&ctx2, "1.0.2.8")));
     }
@@ -631,6 +635,8 @@ mod tests {
                 host: "www.google.com",
                 port: 443,
                 src_ip: None,
+                in_port: None,
+                process: None,
             },
             "www.google.com"
         )));
