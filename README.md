@@ -9,7 +9,7 @@
 - **轻**：纯 Rust 异步实现，无 GC、无 UI 依赖，空闲内存约 3~4 MB，长期后台运行负担小。
 - **会自己挑节点**：内置轻量 `smart` 策略组，按实测延迟、抖动与成功率给节点打分；优质节点之间保持黏性、同一域名稳定落点，不来回跳线；节点失败自动指数退避，建连失败换点重试（最多 3 次）。
 - **支持钉钉直连**：HTTP 出站支持 `With-At`、`Baidu-Direct`、`del-host` 与自定义 CONNECT 路径。`With-At: im.dingtalk.com` 会直接改写 CONNECT 目标行，且不会把该请求头泄漏出去。
-- **TUN 稳得住**：Android VpnService fd + smoltcp 用户态 TCP/IP 栈，160 个 TCP 槽位，配合 TIME_WAIT 立即回收、关闭宽限期与握手超时，避免槽位耗尽刷屏。
+- **TUN 稳得住**：Android VpnService fd + smoltcp 用户态 TCP/IP 栈，160 个 TCP 槽位，启用 RFC 9438 CUBIC 拥塞控制，配合 TIME_WAIT 立即回收、关闭宽限期与握手超时，避免槽位耗尽刷屏。
 - **连接看得见**：`/connections` 返回真实活跃连接，包含命中规则、代理链与上下行字节，支持按 ID 断开或一键清空。
 - **订阅更宽容**：配置里不认识的协议或代理组会跳过，不会因为一条不支持的节点让整份订阅加载失败。
 
@@ -124,15 +124,20 @@ gzip -9 -c target/aarch64-linux-android/release/dance-rs > preset/dance-rs.gz
 
 ## 验证情况
 
-- **单元测试**：60 项（59 通过、1 忽略），覆盖配置解析、规则、GeoIP / GEOSITE、DNS、TUN 包、协议编解码、Smart 选点、With-At CONNECT 等
+- **单元测试**：61 项（60 通过、1 忽略），覆盖配置解析、规则、GeoIP / GEOSITE、DNS、TUN 包、CUBIC 拥塞控制生效、协议编解码、Smart 选点、With-At CONNECT 等
 - **TUN 端到端**：顺序 300 连接 / 并发 140 连接稳定运行，TCP 槽位正常回收，无池耗尽
 - **吞吐**：10 MB 上传 / 20 MB 下载通过
 - **Smart 与直连**：With-At CONNECT 改写与节点故障时自动切换均通过单测和联调验证
 - **Android 交叉编译**：三个 ABI 全部通过，JNI 符号完整导出
 
+## TCP 拥塞控制
+
+TUN 与 WireGuard 两条用户态 TCP 路径都启用了 smoltcp 0.14 的 **CUBIC**（RFC 9438，含慢启动、快速恢复、RTO 恢复与空闲期处理）。此前依赖未开启 `socket-tcp-cubic` feature，socket 实际运行在 `NoControl` 下——发送窗口只受对端接收窗口约束，高丢包时会持续猛发、进一步加剧拥塞；启用 CUBIC 后会在丢包时按 cubic 曲线退避并重传。
+
+库本身仍有上限：SACK 仅支持单个块、RTO 下限固定 1 秒、不提供 BBR 与 TSO/GRO 卸载；每连接 32KB 缓冲是为 160 并发槽位做的内存权衡。因此高丢包场景会比之前稳定，但极端条件下仍不及 Linux 内核协议栈。
+
 ## 已知边界
 
 - `GEOIP` 使用内置粗粒度 CN 网段，精确分流需要接入 maxminddb。
-- smoltcp 的 TCP 拥塞控制为简化实现，极端高丢包场景不如系统协议栈。
 - 出站代理的 UDP 转发尚不完整，TUN 下的 UDP/DNS 转发不受影响。
 - 许可证：GPL-3.0。

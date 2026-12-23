@@ -25,7 +25,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
 use smoltcp::phy::{Checksum, Device, DeviceCapabilities, Medium, RxToken, TxToken};
-use smoltcp::socket::tcp::{self, Socket as TcpSocket, State};
+use smoltcp::socket::tcp::{self, CongestionControl, Socket as TcpSocket, State};
 use smoltcp::time::Instant as SmolInstant;
 use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, IpListenEndpoint, Ipv4Address, Ipv6Address};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -254,6 +254,7 @@ impl TcpStack {
         let sock = self.sockets.get_mut::<TcpSocket>(handle);
         sock.abort();
         sock.set_timeout(Some(TCP_KEEP_IDLE.into()));
+        sock.set_congestion_control(CongestionControl::Cubic);
         sock.set_nagle_enabled(false);
         sock.set_ack_delay(None);
         if sock
@@ -627,5 +628,25 @@ mod tests {
         pkt[13] = 0x50;
         pkt[33] = 0x10; // ACK
         assert!(!parse_tcp_packet(&pkt).unwrap().4);
+    }
+
+    #[test]
+    fn new_connection_uses_cubic_congestion_control() {
+        // 不需要真实 tun fd：feed_packet 只入队并分配 socket，不触发 poll 写设备。
+        let mut stack = TcpStack::new(-1);
+        let mut pkt = vec![0u8; 40];
+        pkt[0] = 0x45;
+        pkt[2..4].copy_from_slice(&40u16.to_be_bytes());
+        pkt[8] = 64;
+        pkt[9] = 6;
+        pkt[12..16].copy_from_slice(&[10, 0, 0, 2]);
+        pkt[16..20].copy_from_slice(&[93, 184, 216, 34]);
+        pkt[20..22].copy_from_slice(&54321u16.to_be_bytes());
+        pkt[22..24].copy_from_slice(&443u16.to_be_bytes());
+        pkt[32..34].copy_from_slice(&[0x50, 0x02]); // SYN
+        assert!(stack.feed_packet(&pkt));
+
+        let sock = stack.sockets.get::<TcpSocket>(stack.handles[0]);
+        assert_eq!(sock.congestion_control(), CongestionControl::Cubic);
     }
 }

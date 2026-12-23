@@ -100,7 +100,7 @@ zstd = "0.13"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "blocking"] }
 
 # 用户态 TCP/IP 栈（TUN 与 WireGuard 隧道内的 TCP/UDP 流量）
-smoltcp = { version = "0.14", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-udp"] }
+smoltcp = { version = "0.14", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-tcp-cubic", "socket-udp"] }
 
 # utilities
 libc = "0.2"

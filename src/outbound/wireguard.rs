@@ -29,7 +29,7 @@ use boringtun::noise::{Tunn, TunnResult};
 use boringtun::x25519::{PublicKey, StaticSecret};
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
 use smoltcp::phy::{Checksum, Device, DeviceCapabilities, Medium, RxToken, TxToken};
-use smoltcp::socket::tcp::{self, Socket as TcpSocket, State};
+use smoltcp::socket::tcp::{self, CongestionControl, Socket as TcpSocket, State};
 use smoltcp::time::{Duration as SmolDuration, Instant as SmolInstant};
 use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, IpEndpoint, IpListenEndpoint, Ipv4Address};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -398,6 +398,7 @@ pub async fn connect(node: &WireguardNode, target: &Target) -> anyhow::Result<Wg
             let WgState { iface, sockets, .. } = &mut *st;
             let sock = sockets.get_mut::<TcpSocket>(handle);
             sock.set_timeout(Some(SmolDuration::from_secs(60)));
+            sock.set_congestion_control(CongestionControl::Cubic);
             sock.connect(
                 iface.context(),
                 IpEndpoint::new(IpAddress::Ipv4(smol_v4(dst_ip)), target.port),
