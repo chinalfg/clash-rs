@@ -285,15 +285,17 @@ impl TcpStack {
             // 1) smoltcp 收到的数据 → bridge 任务
             if can_recv {
                 let mut buf = [0u8; 8192];
+                let to_bridge = self.slots[idx].to_bridge.clone();
                 let sock = self.sockets.get_mut::<TcpSocket>(handle);
-                while sock.can_recv() {
-                    match sock.recv_slice(&mut buf) {
-                        Ok(n) if n > 0 => {
-                            if let Some(tx) = &self.slots[idx].to_bridge {
-                                let _ = tx.try_send(ToBridge::Data(buf[..n].to_vec()));
-                            }
+                if let Some(tx) = to_bridge {
+                    while sock.can_recv() {
+                        // 先预留通道槽位：队列满时停止读取，让 TCP 接收窗口收紧形成背压，
+                        // 绝不能丢弃已从 socket 读出的字节（否则上行数据会静默截断）。
+                        let Ok(permit) = tx.try_reserve() else { break };
+                        match sock.recv_slice(&mut buf) {
+                            Ok(n) if n > 0 => permit.send(ToBridge::Data(buf[..n].to_vec())),
+                            _ => break,
                         }
-                        _ => break,
                     }
                 }
             }
@@ -302,9 +304,14 @@ impl TcpStack {
             if matches!(state, State::CloseWait | State::FinWait2 | State::TimeWait)
                 && !self.slots[idx].eof_sent
             {
-                self.slots[idx].eof_sent = true;
-                if let Some(tx) = &self.slots[idx].to_bridge {
-                    let _ = tx.try_send(ToBridge::Eof);
+                // 通道满时下轮再试，避免 EOF 标记被丢弃导致上行无法正常收尾。
+                let sent = self.slots[idx]
+                    .to_bridge
+                    .as_ref()
+                    .map(|tx| tx.try_send(ToBridge::Eof).is_ok())
+                    .unwrap_or(true);
+                if sent {
+                    self.slots[idx].eof_sent = true;
                 }
             }
             if matches!(state, State::CloseWait | State::Closing) && !self.slots[idx].fin_sent {
