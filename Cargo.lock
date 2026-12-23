@@ -522,13 +522,14 @@ dependencies = [
 
 [[package]]
 name = "clash-rs"
-version = "0.5.3"
+version = "0.5.4"
 dependencies = [
  "aes 0.8.4",
  "aes-gcm 0.10.3",
  "anyhow",
  "base64 0.22.1",
  "blake2",
+ "blake3",
  "boringtun",
  "bytes",
  "chacha20poly1305 0.10.1",
@@ -1624,7 +1625,7 @@ checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
 name = "meta-config"
-version = "0.5.3"
+version = "0.5.4"
 dependencies = [
  "aes 0.8.4",
  "anyhow",
@@ -1643,7 +1644,7 @@ dependencies = [
 
 [[package]]
 name = "meta-protocol"
-version = "0.5.3"
+version = "0.5.4"
 dependencies = [
  "aes-gcm 0.10.3",
  "anyhow",

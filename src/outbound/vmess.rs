@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::crypto::nonce_increment;
-use super::{connect_server, ProxyStream, Target};
+use super::{connect_server, Target};
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -56,11 +56,13 @@ pub struct VmessNode {
     pub security: VmessSecurity,
     pub tls: bool,
     pub skip_cert_verify: bool,
+    pub network: String,
+    pub ws_opts: meta_config::WsOptions,
 }
 
 /// 已建立、完成 VMess 握手的连接。
 pub struct VmessConn {
-    stream: ProxyStream,
+    stream: meta_protocol::BoxStream,
     // 请求方向（客户端 -> 服务器）
     req_key: [u8; 16],
     req_nonce: [u8; 12],
@@ -72,7 +74,20 @@ pub struct VmessConn {
 
 impl VmessConn {
     pub async fn connect(node: &VmessNode, target: &Target) -> anyhow::Result<Self> {
-        let mut stream = connect_server(&node.server, node.port, node.tls, node.skip_cert_verify).await?;
+        let base = connect_server(&node.server, node.port, node.tls, node.skip_cert_verify).await?;
+        let mut stream: meta_protocol::BoxStream = if node.network.eq_ignore_ascii_case("ws") {
+            let authority = format!("{}:{}", node.server, node.port);
+            let (ws, _) = meta_protocol::websocket::connect(
+                Box::new(base) as meta_protocol::BoxStream,
+                &authority,
+                &node.ws_opts,
+                &[],
+            )
+            .await?;
+            ws
+        } else {
+            Box::new(base)
+        };
         let uuid = super::parse_uuid(&node.uuid)?;
         let cmd_key = cmd_key(&uuid);
 

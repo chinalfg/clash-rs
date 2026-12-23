@@ -376,6 +376,11 @@ static uint16_t grease_index_to_value(const SSL_HANDSHAKE *hs,
   uint16_t ret = hs->grease_seed[index];
   ret = (ret & 0xf0) | 0x0a;
   ret |= ret << 8;
+  // 0x0a0a is the real X25519MLKEM768 group ID in Chrome/Xray REALITY;
+  // never emit it as a GREASE value to avoid colliding with the key share.
+  if (ret == 0x0a0a) {
+    ret = 0x5a5a;
+  }
   return ret;
 }
 

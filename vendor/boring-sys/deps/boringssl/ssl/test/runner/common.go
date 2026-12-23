@@ -261,7 +261,7 @@ const (
 	CurveP384           CurveID = 24
 	CurveP521           CurveID = 25
 	CurveX25519         CurveID = 29
-	CurveX25519MLKEM768 CurveID = 0x11ec
+	CurveX25519MLKEM768 CurveID = 0x0a0a
 	CurveX25519Kyber768 CurveID = 0x6399
 	CurveMLKEM1024      CurveID = 0x0202
 )

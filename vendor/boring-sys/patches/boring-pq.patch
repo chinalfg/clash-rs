@@ -115,7 +115,7 @@ index 055b3e025..09d6508f4 100644
 --- a/include/openssl/ssl.h
 +++ b/include/openssl/ssl.h
 @@ -2586,6 +2586,7 @@ OPENSSL_EXPORT size_t SSL_CTX_get_num_tickets(const SSL_CTX *ctx);
- #define SSL_GROUP_X25519_MLKEM768 0x11ec
+ #define SSL_GROUP_X25519_MLKEM768 0x0a0a
  #define SSL_GROUP_X25519_KYBER768_DRAFT00 0x6399
  #define SSL_GROUP_MLKEM1024 0x0202
 +#define SSL_GROUP_P256_KYBER768_DRAFT00 0xfe32

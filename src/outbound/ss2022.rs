@@ -9,8 +9,11 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use aes::{Aes128, Aes256};
 use base64::Engine;
+use cipher::{BlockEncrypt, KeyInit, generic_array::GenericArray};
 use rand::RngCore;
+use sha2::{Digest, Sha256};
 use shadowsocks_crypto::kind::CipherKind;
 use shadowsocks_crypto::v2::tcp::TcpCipher;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -47,29 +50,89 @@ impl Ss2022Method {
     }
 }
 
-/// 解码 base64 编码的 SS2022 主密钥（兼容标准 / URL-safe / 无 padding）。
-pub fn decode_master_key(password: &str, salt_len: usize) -> anyhow::Result<Vec<u8>> {
-    let s = password.trim();
-    let key = base64::engine::general_purpose::STANDARD
-        .decode(s)
-        .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(s))
-        .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(s))
-        .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(s))
-        .map_err(|e| anyhow::anyhow!("invalid ss2022 base64 master key: {e}"))?;
-    if key.len() != salt_len {
-        anyhow::bail!(
-            "ss2022 master key length {} != expected {salt_len}",
-            key.len()
-        );
+/// 解码 SS2022 密码（兼容标准 / URL-safe / 无 padding，以及 `serverKey:clientKey` 多用户格式）。
+/// 返回全部 PSK；最后一个为客户端加密与解密响应使用的密钥。
+pub fn decode_master_keys(password: &str, salt_len: usize) -> anyhow::Result<Vec<Vec<u8>>> {
+    let mut keys = Vec::new();
+    for part in password.trim().split(':') {
+        let s = part.trim();
+        let mut key = base64::engine::general_purpose::STANDARD
+            .decode(s)
+            .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(s))
+            .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(s))
+            .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(s))
+            .map_err(|e| anyhow::anyhow!("invalid ss2022 base64 master key: {e}"))?;
+        if key.len() < salt_len {
+            anyhow::bail!(
+                "ss2022 master key length {} < expected {salt_len}",
+                key.len()
+            );
+        }
+        if key.len() > salt_len {
+            key = Sha256::digest(&key)[..salt_len].to_vec();
+        }
+        keys.push(key);
     }
-    Ok(key)
+    if keys.is_empty() {
+        anyhow::bail!("empty ss2022 password");
+    }
+    Ok(keys)
+}
+
+/// 兼容单密钥调用：返回客户端密钥（多用户密码的最后一个）。
+pub fn decode_master_key(password: &str, salt_len: usize) -> anyhow::Result<Vec<u8>> {
+    Ok(decode_master_keys(password, salt_len)?.pop().unwrap())
+}
+
+/// 多用户 SS2022 扩展身份头：与 sing-shadowsocks `writeExtendedIdentityHeaders` 一致，
+/// 紧跟 salt 以明文发送，供服务端识别客户端 PSK。
+fn write_extended_identity_headers(
+    psk_list: &[Vec<u8>],
+    salt: &[u8],
+    salt_len: usize,
+) -> anyhow::Result<Vec<u8>> {
+    if psk_list.len() < 2 {
+        return Ok(Vec::new());
+    }
+    let mut psk_hash = Vec::with_capacity((psk_list.len() - 1) * 16);
+    for psk in &psk_list[1..] {
+        psk_hash.extend_from_slice(&blake3::hash(psk).as_bytes()[..16]);
+    }
+    let mut out = Vec::with_capacity(psk_hash.len());
+    for (i, psk) in psk_list.iter().take(psk_list.len() - 1).enumerate() {
+        let mut key_material = Vec::with_capacity(salt_len * 2);
+        key_material.extend_from_slice(psk);
+        key_material.extend_from_slice(salt);
+        let mut hasher = blake3::Hasher::new_derive_key("shadowsocks 2022 identity subkey");
+        hasher.update(&key_material);
+        let subkey = hasher.finalize();
+        let mut block = GenericArray::clone_from_slice(&psk_hash[i * 16..(i + 1) * 16]);
+        match salt_len {
+            16 => {
+                let cipher = Aes128::new_from_slice(&subkey.as_bytes()[..16])
+                    .map_err(|_| anyhow::anyhow!("ss2022 identity cipher"))?;
+                cipher.encrypt_block(&mut block);
+            }
+            32 => {
+                let cipher = Aes256::new_from_slice(subkey.as_bytes())
+                    .map_err(|_| anyhow::anyhow!("ss2022 identity cipher"))?;
+                cipher.encrypt_block(&mut block);
+            }
+            _ => anyhow::bail!("unsupported ss2022 salt length: {salt_len}"),
+        }
+        out.extend_from_slice(&block);
+    }
+    Ok(out)
 }
 
 pub struct Ss2022Node {
     pub server: String,
     pub port: u16,
     pub method: Ss2022Method,
+    /// 客户端 PSK（多用户密码的最后一段）。
     pub master_key: Vec<u8>,
+    /// 完整 PSK 列表，用于生成扩展身份头。
+    pub psk_list: Vec<Vec<u8>>,
 }
 
 pub struct Ss2022Conn {
@@ -120,6 +183,11 @@ impl Ss2022Conn {
         let mut salt = vec![0u8; node.method.salt_len];
         rand::thread_rng().fill_bytes(&mut salt);
         stream.write_all(&salt).await?;
+        let identity =
+            write_extended_identity_headers(&node.psk_list, &salt, node.method.salt_len)?;
+        if !identity.is_empty() {
+            stream.write_all(&identity).await?;
+        }
 
         let mut write_cipher = TcpCipher::new(node.method.kind, &node.master_key, &salt);
 
@@ -239,6 +307,24 @@ mod tests {
 
         let m32 = Ss2022Method::from_name("2022-blake3-chacha20-poly1305").unwrap();
         assert_eq!(m32.salt_len, 32);
+
+        // 订阅常见 `serverKey:clientKey` 多用户格式。
+        let srv = base64::engine::general_purpose::STANDARD.encode(b"61f8b470290e4a9b8");
+        let cli = base64::engine::general_purpose::STANDARD.encode(b"2d30816d-c036-47");
+        let keys = decode_master_keys(&format!("{srv}:{cli}"), 16).unwrap();
+        assert_eq!(keys.len(), 2);
+        // 与 sing-shadowsocks 一致：超过 salt_len 的 PSK 用 SHA-256 截断。
+        assert_eq!(keys[0], &Sha256::digest(b"61f8b470290e4a9b8")[..16]);
+        assert_eq!(keys[1], b"2d30816d-c036-47");
+        assert_eq!(decode_master_key(&format!("{srv}:{cli}"), 16).unwrap(), keys[1]);
+
+        let salt = vec![0x11u8; 16];
+        let id = write_extended_identity_headers(&keys, &salt, 16).unwrap();
+        assert_eq!(id.len(), 16);
+        assert_ne!(id, vec![0u8; 16]);
+        assert!(write_extended_identity_headers(&keys[..1], &salt, 16)
+            .unwrap()
+            .is_empty());
     }
 
     #[tokio::test]

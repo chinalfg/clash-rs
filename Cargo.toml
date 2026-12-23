@@ -1,6 +1,6 @@
 [package]
 name = "clash-rs"
-version = "0.5.3"
+version = "0.5.4"
 edition = "2021"
 description = "A Clash-compatible proxy core written in Rust"
 license = "GPL-3.0-only"
@@ -10,7 +10,7 @@ members = ["vendor/meta-config", "vendor/meta-protocol"]
 resolver = "2"
 
 [workspace.package]
-version = "0.5.3"
+version = "0.5.4"
 edition = "2024"
 rust-version = "1.93"
 license = "GPL-3.0-only"
@@ -89,6 +89,7 @@ h3 = "0.0.9"
 h3-quinn = "0.0.12"
 http = "1"
 blake2 = "0.10"
+blake3 = "1.8.9"
 
 # WireGuard（Noise_IKpsk2，BoringTun 纯 Rust 实现）
 boringtun = "0.7.1"

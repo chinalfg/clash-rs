@@ -177,8 +177,8 @@ const CHROMIUM_CIPHERS: &str = "TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:TL
 const FIREFOX_CIPHERS: &str = "TLS_AES_128_GCM_SHA256:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_256_GCM_SHA384:ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-AES256-SHA:ECDHE-RSA-AES128-SHA:ECDHE-RSA-AES256-SHA:AES128-GCM-SHA256:AES256-GCM-SHA384:AES128-SHA:AES256-SHA";
 const CHROMIUM_SIGALGS: &str = "ecdsa_secp256r1_sha256:rsa_pss_rsae_sha256:rsa_pkcs1_sha256:ecdsa_secp384r1_sha384:rsa_pss_rsae_sha384:rsa_pkcs1_sha384:rsa_pss_rsae_sha512:rsa_pkcs1_sha512";
 const FIREFOX_SIGALGS: &str = "ecdsa_secp256r1_sha256:ecdsa_secp384r1_sha384:ecdsa_secp521r1_sha512:rsa_pss_rsae_sha256:rsa_pss_rsae_sha384:rsa_pss_rsae_sha512:rsa_pkcs1_sha256:rsa_pkcs1_sha384:rsa_pkcs1_sha512:ecdsa_sha1:rsa_pkcs1_sha1";
-const KEY_SHARES_CHROME: &[u16] = &[0x11ec, 29];
-const KEY_SHARES_FIREFOX: &[u16] = &[0x11ec, 29, 23];
+const KEY_SHARES_CHROME: &[u16] = &[0x0a0a, 29];
+const KEY_SHARES_FIREFOX: &[u16] = &[0x0a0a, 29, 23];
 const KEY_SHARES_CLASSIC: &[u16] = &[29, 23];
 const KEY_SHARE_X25519: &[u16] = &[29];
 const FIREFOX_EXTENSIONS: &[u16] = &[
@@ -348,19 +348,19 @@ fn profile(kind: TlsFingerprint) -> BrowserProfile {
     let session_ticket = !matches!(kind, TlsFingerprint::Safari | TlsFingerprint::Ios);
     let fixture_sha256 = match kind {
         TlsFingerprint::Chrome => {
-            "6c909d834bd3a689b7b7d61c52963700cb7b1f1ab0b09184261131ebac86636b"
+            "181fe6196cab2bc6703fd6c2c914549372200890968f6dff4a30cbc8558ee8c1"
         }
         TlsFingerprint::Android => {
-            "6c909d834bd3a689b7b7d61c52963700cb7b1f1ab0b09184261131ebac86636b"
+            "181fe6196cab2bc6703fd6c2c914549372200890968f6dff4a30cbc8558ee8c1"
         }
         TlsFingerprint::Firefox => {
-            "bbaf12e4f0e0a9dee376d9ddbdc25d259f6f714e200ab2780f71c6332ec1d261"
+            "723c6ecd980c114e3cadc6e8615692877aaff00585cffe7257bd8f565f299f0a"
         }
         TlsFingerprint::Safari => {
             "c35bfbbe9a2e6922623761f28f0c2a5a7d6fef9ea7b7e9f698f13beb19a50fe2"
         }
         TlsFingerprint::Ios => "c35bfbbe9a2e6922623761f28f0c2a5a7d6fef9ea7b7e9f698f13beb19a50fe2",
-        TlsFingerprint::Edge => "6c909d834bd3a689b7b7d61c52963700cb7b1f1ab0b09184261131ebac86636b",
+        TlsFingerprint::Edge => "181fe6196cab2bc6703fd6c2c914549372200890968f6dff4a30cbc8558ee8c1",
         TlsFingerprint::_360 => "02185a57acbe8c5f282b94b81403320e0d4aa2ea9000ec7da1d54318ce41a4d0",
         TlsFingerprint::Qq => "02185a57acbe8c5f282b94b81403320e0d4aa2ea9000ec7da1d54318ce41a4d0",
         TlsFingerprint::Randomized => {
@@ -799,7 +799,9 @@ mod tests {
     }
 
     fn grease(value: u16) -> bool {
-        value & 0x0f0f == 0x0a0a && value >> 8 == value & 0xff
+        // 0x0a0a is both a RFC 8701 GREASE value and the real
+        // X25519MLKEM768 group ID used by Chrome/Xray REALITY.
+        value != 0x0a0a && value & 0x0f0f == 0x0a0a && value >> 8 == value & 0xff
     }
 
     fn normalized_fixture(hello: &WireHello) -> String {
@@ -933,7 +935,7 @@ mod tests {
             let group = u16::from_be_bytes([shares[offset], shares[offset + 1]]);
             let len = u16::from_be_bytes([shares[offset + 2], shares[offset + 3]]) as usize;
             offset += 4;
-            if group == 0x11ec {
+            if group == 0x0a0a {
                 hybrid = Some(&shares[offset + len - 32..offset + len]);
             } else if group == 29 {
                 classic = Some(&shares[offset..offset + len]);
@@ -1028,7 +1030,7 @@ mod tests {
                 .into_iter()
                 .filter(|value| !grease(*value))
                 .collect::<Vec<_>>(),
-            [0x11ec, 29, 23, 24]
+            [0x0a0a, 29, 23, 24]
         );
         assert_eq!(
             u16s(&hello.extension(13)[2..]),
@@ -1042,7 +1044,7 @@ mod tests {
         assert_eq!(hello.extension(51764), [0, 0]);
         assert_eq!(
             normalized_fixture(&hello),
-            "6c909d834bd3a689b7b7d61c52963700cb7b1f1ab0b09184261131ebac86636b"
+            "181fe6196cab2bc6703fd6c2c914549372200890968f6dff4a30cbc8558ee8c1"
         );
     }
 
@@ -1067,7 +1069,7 @@ mod tests {
             FIREFOX_EXTENSIONS
         );
         let groups = hello.extension(10);
-        assert_eq!(u16s(&groups[2..]), [0x11ec, 29, 23, 24, 25, 256, 257]);
+        assert_eq!(u16s(&groups[2..]), [0x0a0a, 29, 23, 24, 25, 256, 257]);
         let shares = hello.extension(51);
         let mut offset = 2;
         let mut key_shares = Vec::new();
@@ -1077,7 +1079,7 @@ mod tests {
             key_shares.push((group, len));
             offset += 4 + len;
         }
-        assert_eq!(key_shares, [(0x11ec, 1216), (29, 32), (23, 65)]);
+        assert_eq!(key_shares, [(0x0a0a, 1216), (29, 32), (23, 65)]);
         assert_eq!(
             u16s(&hello.extension(13)[2..]),
             [
@@ -1100,7 +1102,7 @@ mod tests {
         );
         assert_eq!(
             normalized_fixture(&hello),
-            "bbaf12e4f0e0a9dee376d9ddbdc25d259f6f714e200ab2780f71c6332ec1d261"
+            "723c6ecd980c114e3cadc6e8615692877aaff00585cffe7257bd8f565f299f0a"
         );
     }
 

@@ -198,7 +198,11 @@ async fn connect_vless_meta(proxy: &Proxy, target: &Target) -> anyhow::Result<me
     if let Some(ro) = reality_opts {
         let mut r = serde_yaml::Mapping::new();
         r.insert("public-key".into(), ro.public_key.clone().into());
-        r.insert("short-id".into(), ro.short_id.clone().into());
+        // meta-config 的 Reality.short_id 是必填 String；订阅里 null 时按空 short-id 处理。
+        r.insert(
+            "short-id".into(),
+            ro.short_id.clone().unwrap_or_default().into(),
+        );
         doc.insert("reality-opts".into(), serde_yaml::Value::Mapping(r));
     }
     let mp: meta_config::Proxy = serde_yaml::from_value(serde_yaml::Value::Mapping(doc))?;
@@ -309,12 +313,14 @@ pub async fn connect_outbound(proxy: &Proxy, target: &Target) -> anyhow::Result<
             ..
         } => {
             if let Some(method) = ss2022::Ss2022Method::from_name(cipher) {
-                let master_key = ss2022::decode_master_key(password, method.salt_len)?;
+                let psk_list = ss2022::decode_master_keys(password, method.salt_len)?;
+                let master_key = psk_list.last().unwrap().clone();
                 let node = ss2022::Ss2022Node {
                     server: server.clone(),
                     port: *port,
                     method,
                     master_key,
+                    psk_list,
                 };
                 return Ok(OutboundConn::Shadowsocks2022(
                     ss2022::Ss2022Conn::connect(&node, target).await?,
@@ -373,6 +379,8 @@ pub async fn connect_outbound(proxy: &Proxy, target: &Target) -> anyhow::Result<
             security,
             tls,
             skip_cert_verify,
+            network,
+            ws_opts,
             ..
         } => {
             let node = vmess::VmessNode {
@@ -382,6 +390,11 @@ pub async fn connect_outbound(proxy: &Proxy, target: &Target) -> anyhow::Result<
                 security: vmess::VmessSecurity::from_name(security),
                 tls: *tls,
                 skip_cert_verify: *skip_cert_verify,
+                network: network.clone().unwrap_or_else(|| "tcp".to_string()),
+                ws_opts: ws_opts
+                    .as_ref()
+                    .map(|o| o.to_meta())
+                    .unwrap_or_default(),
             };
             Ok(OutboundConn::Vmess(vmess::VmessConn::connect(&node, target).await?))
         }

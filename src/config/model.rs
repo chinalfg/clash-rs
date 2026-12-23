@@ -194,7 +194,7 @@ pub enum Proxy {
         #[serde(default)]
         password: Option<String>,
     },
-    /// VMess（AEAD）。
+    /// VMess（AEAD，支持 TCP / WebSocket 传输）。
     #[serde(rename = "vmess")]
     Vmess {
         name: String,
@@ -209,6 +209,10 @@ pub enum Proxy {
         skip_cert_verify: bool,
         #[serde(default)]
         udp: bool,
+        #[serde(default)]
+        network: Option<String>,
+        #[serde(alias = "ws-opts", default)]
+        ws_opts: Option<WsOpts>,
     },
     /// VLESS（支持 TLS / Reality / XTLS Vision / 浏览器指纹）。
     #[serde(rename = "vless")]
@@ -328,8 +332,50 @@ pub enum Proxy {
 pub struct RealityOpts {
     #[serde(alias = "public-key")]
     pub public_key: String,
+    /// 订阅里可能是 `short-id: null`，用 Option 兼容。
     #[serde(alias = "short-id", default)]
-    pub short_id: String,
+    pub short_id: Option<String>,
+}
+
+/// WebSocket 传输选项（VMess / VLESS over ws）。
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct WsOpts {
+    pub path: Option<String>,
+    pub headers: HashMap<String, String>,
+    #[serde(alias = "max-early-data")]
+    pub max_early_data: Option<usize>,
+    #[serde(alias = "early-data-header-name")]
+    pub early_data_header_name: Option<String>,
+    #[serde(alias = "v2ray-http-upgrade")]
+    pub v2ray_http_upgrade: bool,
+    #[serde(alias = "v2ray-http-upgrade-fast-open")]
+    pub v2ray_http_upgrade_fast_open: bool,
+}
+
+impl WsOpts {
+    pub fn to_meta(&self) -> meta_config::WsOptions {
+        let mut opts = meta_config::WsOptions {
+            v2ray_http_upgrade: self.v2ray_http_upgrade,
+            v2ray_http_upgrade_fast_open: self.v2ray_http_upgrade_fast_open,
+            ..Default::default()
+        };
+        if let Some(p) = &self.path {
+            opts.path = p.clone();
+        }
+        opts.headers = self
+            .headers
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        if let Some(n) = self.max_early_data {
+            opts.max_early_data = n;
+        }
+        if let Some(h) = &self.early_data_header_name {
+            opts.early_data_header_name = h.clone();
+        }
+        opts
+    }
 }
 
 /// 逐个解析节点，遇到未知协议或字段不完整的节点不中断整份配置。
@@ -734,11 +780,44 @@ proxies:
                 assert_eq!(servername.as_deref(), Some("www.nvidia.com"));
                 let ro = reality_opts.as_ref().expect("reality opts");
                 assert_eq!(ro.public_key, "O6VbeRov7gsEKNtkvj6RXKNXx08lGlVMXzjGsKJrXgE");
-                assert_eq!(ro.short_id, "7d3419a36740");
+                assert_eq!(ro.short_id.as_deref(), Some("7d3419a36740"));
             }
             other => panic!("expected Vless, got {other:?}"),
         }
         assert!(matches!(cfg.proxies[1], Proxy::Vless { .. }));
+    }
+
+    #[test]
+    fn reality_null_short_id_and_vmess_ws_parsed() {
+        let text = r#"
+proxies:
+  - { name: HK-三网优化, type: vless, server: 82.158.224.107, port: 65329,
+      uuid: 2d30816d-c036-4786-a4f4-165a03c47b6b, flow: xtls-rprx-vision, tls: true,
+      encryption: none, alterId: 0, cipher: auto, client-fingerprint: chrome, network: tcp,
+      servername: www.nvidia.com,
+      reality-opts: { public-key: uM4dwApkQ6auIDjSxo_gpUL9kmgqx24QqziclLBKYHM, "short-id": null } }
+  - { name: 免流阿里成都, type: vmess, server: 47.108.163.9, port: 56003,
+      uuid: 2d30816d-c036-4786-a4f4-165a03c47b6b, alterId: 0, cipher: auto, udp: true,
+      network: ws, "ws-opts": { path: /d6BFSCmexz } }
+  - { name: SS2022-multi, type: ss, server: 2403:18c0:5:8f:c81a:bbff:fed1:c138, port: 10690,
+      cipher: 2022-blake3-aes-128-gcm, password: "ZjRiMWY4NmY1ZTIyNTc3Zg==:MmQzMDgxNmQtYzAzNi00Nw==" }
+"#;
+        let cfg = Config::from_str(text).unwrap();
+        assert_eq!(cfg.proxies.len(), 3);
+        match &cfg.proxies[0] {
+            Proxy::Vless { reality_opts, .. } => {
+                assert!(reality_opts.as_ref().unwrap().short_id.is_none());
+            }
+            other => panic!("expected Vless, got {other:?}"),
+        }
+        match &cfg.proxies[1] {
+            Proxy::Vmess { network, ws_opts, .. } => {
+                assert_eq!(network.as_deref(), Some("ws"));
+                assert_eq!(ws_opts.as_ref().and_then(|o| o.path.as_deref()), Some("/d6BFSCmexz"));
+            }
+            other => panic!("expected Vmess, got {other:?}"),
+        }
+        assert!(matches!(cfg.proxies[2], Proxy::Shadowsocks { .. }));
     }
 
     #[test]
