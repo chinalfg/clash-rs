@@ -82,15 +82,168 @@ impl Default for SnifferConfig {
     }
 }
 
-/// 单个协议的嗅探端口列表，兼容 `{ ports: [...] }` 与 `[...]` 两种写法。
-#[derive(Debug, Clone, Deserialize)]
-#[serde(untagged)]
-pub enum SniffPorts {
-    List(Vec<u16>),
-    Map {
-        #[serde(default)]
-        ports: Vec<u16>,
-    },
+/// 单个协议的嗅探端口集合。
+///
+/// 兼容 Clash / mihomo 的多种写法：`[443, "8080-8880"]`、`{ ports: [...] }`
+/// 以及单个整数或字符串；端口元素可以是数字、`"443"` 或 `"8080-8880"` 区间。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SniffPorts {
+    ranges: Vec<(u16, u16)>,
+}
+
+impl SniffPorts {
+    /// 端口是否落在任一嗅探区间内。
+    pub fn contains(&self, port: u16) -> bool {
+        self.ranges
+            .iter()
+            .any(|(start, end)| (*start..=*end).contains(&port))
+    }
+
+    fn push_range(&mut self, start: u16, end: u16) {
+        self.ranges.push((start.min(end), start.max(end)));
+    }
+
+    /// 解析单个端口或 `start-end` 区间字符串。
+    fn extend_text(&mut self, raw: &str) -> Result<(), String> {
+        let text = raw.trim();
+        if text.is_empty() {
+            return Err("empty port".to_string());
+        }
+        let parse_port = |part: &str| -> Result<u16, String> {
+            part.trim()
+                .parse::<u16>()
+                .map_err(|_| format!("invalid port: {raw}"))
+        };
+        if let Some((a, b)) = text.split_once('-') {
+            self.push_range(parse_port(a)?, parse_port(b)?);
+        } else {
+            let port = parse_port(text)?;
+            self.push_range(port, port);
+        }
+        Ok(())
+    }
+
+    fn extend_num(&mut self, value: i64) -> Result<(), String> {
+        if !(0..=u16::MAX as i64).contains(&value) {
+            return Err(format!("port out of range: {value}"));
+        }
+        self.push_range(value as u16, value as u16);
+        Ok(())
+    }
+}
+
+impl<'de> Deserialize<'de> for SniffPorts {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct PortsVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for PortsVisitor {
+            type Value = SniffPorts;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a port list (numbers or 'start-end' ranges)")
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<Self::Value, E> {
+                let mut out = SniffPorts::default();
+                out.extend_num(value as i64).map_err(E::custom)?;
+                Ok(out)
+            }
+
+            fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<Self::Value, E> {
+                let mut out = SniffPorts::default();
+                out.extend_num(value).map_err(E::custom)?;
+                Ok(out)
+            }
+
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                let mut out = SniffPorts::default();
+                out.extend_text(value).map_err(E::custom)?;
+                Ok(out)
+            }
+
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(SniffPorts::default())
+            }
+
+            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(SniffPorts::default())
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                let mut out = SniffPorts::default();
+                while let Some(item) = seq.next_element::<PortSpec>()? {
+                    out.ranges.extend(item.ranges);
+                }
+                Ok(out)
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut out = SniffPorts::default();
+                while let Some(key) = map.next_key::<String>()? {
+                    if key == "ports" || key == "ports-range" {
+                        let ports: SniffPorts = map.next_value()?;
+                        out.ranges.extend(ports.ranges);
+                    } else {
+                        let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+                Ok(out)
+            }
+        }
+
+        deserializer.deserialize_any(PortsVisitor)
+    }
+}
+
+/// 序列 / 列表中的单个端口元素。
+struct PortSpec {
+    ranges: Vec<(u16, u16)>,
+}
+
+impl<'de> Deserialize<'de> for PortSpec {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct ElementVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for ElementVisitor {
+            type Value = PortSpec;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a port number or 'start-end' range")
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<Self::Value, E> {
+                let mut ports = SniffPorts::default();
+                ports.extend_num(value as i64).map_err(E::custom)?;
+                Ok(PortSpec { ranges: ports.ranges })
+            }
+
+            fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<Self::Value, E> {
+                let mut ports = SniffPorts::default();
+                ports.extend_num(value).map_err(E::custom)?;
+                Ok(PortSpec { ranges: ports.ranges })
+            }
+
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                let mut ports = SniffPorts::default();
+                ports.extend_text(value).map_err(E::custom)?;
+                Ok(PortSpec { ranges: ports.ranges })
+            }
+        }
+
+        deserializer.deserialize_any(ElementVisitor)
+    }
 }
 
 impl SnifferConfig {
@@ -107,11 +260,7 @@ impl SnifferConfig {
             };
         }
         for (proto, ports) in &self.sniff {
-            let list = match ports {
-                SniffPorts::List(v) => v,
-                SniffPorts::Map { ports } => ports,
-            };
-            if list.contains(&port) {
+            if ports.contains(port) {
                 return match proto.to_ascii_uppercase().as_str() {
                     "TLS" => Some("TLS"),
                     "HTTP" => Some("HTTP"),
@@ -942,6 +1091,49 @@ pub async fn resolve_host(host: &str) -> anyhow::Result<IpAddr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sniffer_ports_support_ranges_and_forms() {
+        let text = r#"
+sniffer:
+  enable: true
+  sniff:
+    HTTP:
+      ports: [80, "8080-8880"]
+      override-destination: true
+    TLS:
+      ports: [8443]
+    QUIC: [444]
+    SSH: 22
+"#;
+        let cfg = Config::from_str(text).unwrap();
+        assert!(cfg.sniffer.enable);
+        assert_eq!(cfg.sniffer.protocol_for(80), Some("HTTP"));
+        assert_eq!(cfg.sniffer.protocol_for(8080), Some("HTTP"));
+        assert_eq!(cfg.sniffer.protocol_for(8880), Some("HTTP"));
+        assert_eq!(cfg.sniffer.protocol_for(8881), None);
+        assert_eq!(cfg.sniffer.protocol_for(8443), Some("HTTP"));
+        assert!(cfg.sniffer.sniff.get("QUIC").unwrap().contains(444));
+        assert!(cfg.sniffer.sniff.get("SSH").unwrap().contains(22));
+        assert!(!cfg.sniffer.sniff.get("SSH").unwrap().contains(23));
+    }
+
+    #[test]
+    fn sniffer_handles_empty_and_string_ports() {
+        let text = r#"
+sniffer:
+  enable: true
+  sniff:
+    TLS:
+      ports: "443"
+    HTTP: []
+    QUIC:
+"#;
+        let cfg = Config::from_str(text).unwrap();
+        assert_eq!(cfg.sniffer.protocol_for(443), Some("TLS"));
+        assert!(cfg.sniffer.sniff.get("HTTP").unwrap().contains(80) == false);
+        assert!(!cfg.sniffer.sniff.get("QUIC").unwrap().contains(443));
+    }
 
     #[test]
     fn vless_reality_vision_parsed() {
