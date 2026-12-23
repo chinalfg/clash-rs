@@ -373,6 +373,7 @@ impl Core {
             .collect();
         let providers = Arc::new(crate::router::rule_provider::RuleProviderStore::new());
         let home_dir = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+        crate::router::geoip::load_override(&home_dir);
         crate::router::rule_provider::load_providers(&cfg.rule_providers, &providers, &home_dir);
         let router = Router::with_providers(cfg.rules, providers);
         let selected = groups

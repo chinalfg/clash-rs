@@ -63,6 +63,35 @@ pub fn parse_socks_addr(buf: &[u8]) -> Option<(Target, usize)> {
     Some((Target { host, port }, off))
 }
 
+/// 构造 VLESS UDP 请求头：`[Version 0][UUID 16B][AddonsLen 0][Cmd 2][Port 2B][AddrType][Addr]`。
+/// 地址类型为 1=IPv4、2=Domain、3=IPv6（VLESS 规范，与 SOCKS5 不同）。
+pub fn encode_vless_udp_header(uuid: &[u8; 16], target: &Target) -> Vec<u8> {
+    let mut out = Vec::with_capacity(1 + 16 + 1 + 1 + 2 + 1 + 255);
+    out.push(0x00); // Version
+    out.extend_from_slice(uuid);
+    out.push(0x00); // Addons Length = 0
+    out.push(0x02); // Command = UDP
+    out.extend_from_slice(&target.port.to_be_bytes());
+    match target.host.parse::<IpAddr>() {
+        Ok(IpAddr::V4(v4)) => {
+            out.push(0x01);
+            out.extend_from_slice(&v4.octets());
+        }
+        Ok(IpAddr::V6(v6)) => {
+            out.push(0x03);
+            out.extend_from_slice(&v6.octets());
+        }
+        Err(_) => {
+            let b = target.host.as_bytes();
+            let len = b.len().min(255);
+            out.push(0x02);
+            out.push(len as u8);
+            out.extend_from_slice(&b[..len]);
+        }
+    }
+    out
+}
+
 /// 为选中代理创建 UDP 中继会话，返回投递出站数据报的通道。
 pub async fn spawn_proxy_session(
     proxy: Proxy,
@@ -94,8 +123,19 @@ pub async fn spawn_proxy_session(
                     if pkt[0] != 0 || pkt[1] != 0 || pkt[2] != 0 {
                         continue;
                     }
-                    if let Some((_, off)) = parse_socks_addr(&pkt[3..]) {
-                        sink(wrap_response(&pkt[3 + off..], &t));
+                    if let Some((resp_target, off)) = parse_socks_addr(&pkt[3..]) {
+                        // 校验回包目标，避免上游串包投递到当前会话；域名与 IP 同值也视为匹配。
+                        let same_host = resp_target.host == t.host
+                            || match (
+                                resp_target.host.parse::<IpAddr>(),
+                                t.host.parse::<IpAddr>(),
+                            ) {
+                                (Ok(a), Ok(b)) => a == b,
+                                _ => false,
+                            };
+                        if resp_target.port == t.port && same_host {
+                            sink(wrap_response(&pkt[3 + off..], &t));
+                        }
                     }
                 }
             });
@@ -217,6 +257,64 @@ pub async fn spawn_proxy_session(
                 });
             }
         }
+        Proxy::Vless {
+            server,
+            port,
+            uuid,
+            tls,
+            skip_cert_verify,
+            ..
+        } => {
+            // Xray VLESS command 2（无 XUDP/Vision）：UDP 数据在 TCP 流上以
+            // [2B 长度 BE][载荷] 分帧双向传输，服务端回包同样带长度前缀。
+            let uuid_bytes = crate::outbound::parse_uuid(&uuid)?;
+            let mut stream = crate::outbound::connect_server(
+                &server,
+                port,
+                tls,
+                skip_cert_verify,
+            )
+            .await?;
+            let req = encode_vless_udp_header(&uuid_bytes, &target);
+            stream.write_all(&req).await?;
+            stream.flush().await?;
+            let mut resp = [0u8; 2];
+            stream.read_exact(&mut resp).await?;
+            let (mut reader, mut writer) = tokio::io::split(stream);
+            let t = target.clone();
+            tokio::spawn(async move {
+                let mut len_buf = [0u8; 2];
+                loop {
+                    if reader.read_exact(&mut len_buf).await.is_err() {
+                        break;
+                    }
+                    let len = u16::from_be_bytes(len_buf) as usize;
+                    if len == 0 {
+                        continue;
+                    }
+                    let mut payload = vec![0u8; len];
+                    if reader.read_exact(&mut payload).await.is_err() {
+                        break;
+                    }
+                    sink(wrap_response(&payload, &t));
+                }
+            });
+            tokio::spawn(async move {
+                while let Some(payload) = rx.recv().await {
+                    if payload.is_empty() || payload.len() > 65535 {
+                        continue;
+                    }
+                    let mut frame = Vec::with_capacity(2 + payload.len());
+                    frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+                    frame.extend_from_slice(&payload);
+                    if writer.write_all(&frame).await.is_err()
+                        || writer.flush().await.is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+        }
         Proxy::Wireguard {
             server,
             port,
@@ -333,5 +431,89 @@ mod tests {
         assert_eq!(t.host, "a.b.com");
         assert_eq!(t.port, 80);
         assert_eq!(off, dom.len());
+    }
+
+    #[test]
+    fn vless_udp_header_layout() {
+        let uuid = [0x11u8; 16];
+        let t = Target {
+            host: "1.2.3.4".into(),
+            port: 5353,
+        };
+        let h = encode_vless_udp_header(&uuid, &t);
+        let mut want = vec![0x00];
+        want.extend_from_slice(&uuid);
+        want.extend_from_slice(&[0x00, 0x02, 0x14, 0xe9, 0x01]);
+        assert_eq!(&h[..want.len()], &want[..]);
+        assert_eq!(&h[want.len()..], &[1, 2, 3, 4]);
+
+        let t = Target {
+            host: "example.com".into(),
+            port: 53,
+        };
+        let h = encode_vless_udp_header(&uuid, &t);
+        assert_eq!(h[17], 0x00); // Addons len
+        assert_eq!(h[18], 0x02); // Command UDP
+        assert_eq!(&h[19..21], &53u16.to_be_bytes());
+        assert_eq!(h[21], 0x02); // Domain
+        assert_eq!(h[22], 11);
+        assert_eq!(&h[23..34], b"example.com");
+    }
+
+    #[tokio::test]
+    async fn vless_udp_relay_echo() {
+        use tokio::net::TcpListener;
+        use tokio::sync::mpsc;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut head = [0u8; 26];
+            s.read_exact(&mut head).await.unwrap();
+            assert_eq!(head[0], 0x00); // Version
+            assert_eq!(head[17], 0x00); // Addons len
+            assert_eq!(head[18], 0x02); // Command UDP
+            assert_eq!(&head[19..21], &5353u16.to_be_bytes());
+            assert_eq!(head[21], 0x01); // IPv4
+            assert_eq!(&head[22..26], &[1, 2, 3, 4]);
+            s.write_all(&[0x00, 0x00]).await.unwrap(); // VLESS response header
+            let mut len = [0u8; 2];
+            s.read_exact(&mut len).await.unwrap();
+            let mut payload = vec![0u8; u16::from_be_bytes(len) as usize];
+            s.read_exact(&mut payload).await.unwrap();
+            assert_eq!(&payload, b"ping");
+            let reply = b"pong";
+            s.write_all(&(reply.len() as u16).to_be_bytes())
+                .await
+                .unwrap();
+            s.write_all(reply).await.unwrap();
+            s.flush().await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        });
+
+        let proxy: Proxy = serde_yaml::from_str(&format!(
+            "type: vless\nname: v\nserver: {}\nport: {}\nuuid: b831381d-6324-4d53-ad4f-8cda48b30811\n",
+            addr.ip(),
+            addr.port()
+        ))
+        .unwrap();
+        let target = Target {
+            host: "1.2.3.4".into(),
+            port: 5353,
+        };
+        let (tx_done, mut rx_done) = mpsc::unbounded_channel::<Vec<u8>>();
+        let sink: UdpSink = Arc::new(move |data| {
+            let _ = tx_done.send(data);
+        });
+        let wrap: WrapResponse = Arc::new(|data, _| data.to_vec());
+        let tx = spawn_proxy_session(proxy, target, sink, wrap).await.unwrap();
+        tx.send(b"ping".to_vec()).unwrap();
+        let got = tokio::time::timeout(std::time::Duration::from_secs(3), rx_done.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(got, b"pong");
+        server.abort();
     }
 }

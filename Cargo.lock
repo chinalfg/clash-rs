@@ -680,7 +680,7 @@ dependencies = [
 
 [[package]]
 name = "dance-rs"
-version = "0.5.16"
+version = "0.5.17"
 dependencies = [
  "aes 0.8.4",
  "aes-gcm 0.10.3",
@@ -698,6 +698,7 @@ dependencies = [
  "http",
  "jni 0.21.1",
  "libc",
+ "maxminddb",
  "md-5",
  "meta-config",
  "meta-protocol",
@@ -1424,6 +1425,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "ipnetwork"
+version = "0.21.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cf370abdafd54d13e54a620e8c3e1145f28e46cc9d704bc6d94414559df41763"
+
+[[package]]
 name = "itertools"
 version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1609,6 +1616,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "maxminddb"
+version = "0.32.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9b43d2458d977b610b04a3858e6504f06133663d303a1a0606601b530bfc9bc6"
+dependencies = [
+ "ipnetwork",
+ "memchr",
+ "serde",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "md-5"
 version = "0.10.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1626,7 +1645,7 @@ checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
 name = "meta-config"
-version = "0.5.16"
+version = "0.5.17"
 dependencies = [
  "aes 0.8.4",
  "anyhow",
@@ -1645,7 +1664,7 @@ dependencies = [
 
 [[package]]
 name = "meta-protocol"
-version = "0.5.16"
+version = "0.5.17"
 dependencies = [
  "aes-gcm 0.10.3",
  "anyhow",

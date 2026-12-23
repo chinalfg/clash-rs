@@ -1,73 +1,55 @@
-//! 简化版 GeoIP 判断：内置常用中国 IP 网段。
+//! 基于 MaxMind DB（GeoLite2-Country）的精确 GeoIP 查询。
 //!
-//! 注意：这是 MVP 的精简实现，用 /8 等大网段近似覆盖中国大陆 IP，
-//! 精度有限（可能误判少量邻国/港澳台 IP）。生产环境建议改用
-//! maxminddb 加载 GeoLite2 数据库。
+//! 默认使用随二进制打包的 `geoip/GeoLite2-Country.mmdb`（约 3.3 MB，无需联网或外部文件）；
+//! 若工作目录（CLI `-d` 指定的目录）存在同名文件，则加载它覆盖内置库，方便更新数据库。
 
 use std::net::IpAddr;
-use std::sync::LazyLock;
+use std::path::Path;
+use std::sync::{LazyLock, RwLock};
 
-use crate::config::Cidr;
+use maxminddb::geoip2::Country;
+use maxminddb::Reader;
 
-static CN_CIDRS: LazyLock<Vec<Cidr>> = LazyLock::new(|| {
-    // 仅保留「整段基本确定属于中国大陆」的 /8 网段，宁漏判、不误判：
-    // 误判国外为国内会让流量绕过代理直连泄露，比漏判（多走代理）更危险。
-    const RAW: &[&str] = &[
-        "14.0.0.0/8",
-        "27.0.0.0/8",
-        "36.0.0.0/8",
-        "39.0.0.0/8",
-        "42.0.0.0/8",
-        "49.0.0.0/8",
-        "58.0.0.0/8",
-        "59.0.0.0/8",
-        "60.0.0.0/8",
-        "61.0.0.0/8",
-        "101.0.0.0/8",
-        "106.0.0.0/8",
-        "110.0.0.0/8",
-        "111.0.0.0/8",
-        "112.0.0.0/8",
-        "113.0.0.0/8",
-        "114.0.0.0/8",
-        "115.0.0.0/8",
-        "116.0.0.0/8",
-        "117.0.0.0/8",
-        "118.0.0.0/8",
-        "119.0.0.0/8",
-        "120.0.0.0/8",
-        "121.0.0.0/8",
-        "122.0.0.0/8",
-        "123.0.0.0/8",
-        "124.0.0.0/8",
-        "125.0.0.0/8",
-        "153.0.0.0/8",
-        "163.0.0.0/8",
-        "171.0.0.0/8",
-        "175.0.0.0/8",
-        "180.0.0.0/8",
-        "182.0.0.0/8",
-        "183.0.0.0/8",
-        "211.0.0.0/8",
-        "218.0.0.0/8",
-        "219.0.0.0/8",
-        "220.0.0.0/8",
-        "221.0.0.0/8",
-        "222.0.0.0/8",
-        "223.0.0.0/8",
-    ];
-    RAW.iter().map(|s| s.parse().expect("valid cidr")).collect()
+static BUILTIN_DB: &[u8] = include_bytes!("../../geoip/GeoLite2-Country.mmdb");
+
+static READER: LazyLock<RwLock<Reader<Vec<u8>>>> = LazyLock::new(|| {
+    let reader = Reader::from_source(BUILTIN_DB.to_vec())
+        .expect("embedded GeoLite2-Country.mmdb is valid");
+    RwLock::new(reader)
 });
 
-/// 判断 IP 是否属于中国大陆（简化版）。
+/// 若工作目录存在 `GeoLite2-Country.mmdb`，用它覆盖内置数据库。
+pub fn load_override(dir: &Path) {
+    let path = dir.join("GeoLite2-Country.mmdb");
+    match Reader::open_readfile(&path) {
+        Ok(reader) => {
+            *READER.write().unwrap_or_else(|e| e.into_inner()) = reader;
+            tracing::info!("geoip: loaded {}", path.display());
+        }
+        Err(e) => tracing::debug!("geoip: no usable override at {}: {e}", path.display()),
+    }
+}
+
+/// 返回 IP 所属 ISO 3166-1 alpha-2 国家码（如 `CN` / `US`）。
+pub fn country(ip: IpAddr) -> Option<String> {
+    let reader = READER.read().unwrap_or_else(|e| e.into_inner());
+    let result = reader.lookup(ip).ok()?;
+    let record: Country<'_> = result.decode::<Country<'_>>().ok()??;
+    record
+        .country
+        .iso_code
+        .or(record.registered_country.iso_code)
+        .map(str::to_ascii_uppercase)
+}
+
+/// 判断 IP 是否属于中国大陆。
 pub fn is_cn(ip: IpAddr) -> bool {
-    CN_CIDRS.iter().any(|c| c.contains(ip))
+    country(ip).as_deref() == Some("CN")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::IpAddr;
 
     fn ip(s: &str) -> IpAddr {
         s.parse().unwrap()
@@ -79,12 +61,23 @@ mod tests {
         assert!(is_cn(ip("153.3.238.127")), "baidu cdn should be CN");
         assert!(is_cn(ip("223.5.5.5")), "ali dns should be CN");
         assert!(is_cn(ip("114.114.114.114")), "114 dns should be CN");
+        // 旧 /8 粗粒度网段漏判的中国 IP，现在能精确识别
+        assert!(is_cn(ip("1.2.4.8")), "1.2.4.8 should be CN");
     }
 
     #[test]
     fn foreign_ips() {
-        assert!(!is_cn(ip("104.20.23.154")), "example.com should not be CN");
+        assert!(!is_cn(ip("104.20.23.154")), "cloudflare should not be CN");
         assert!(!is_cn(ip("8.8.8.8")), "google dns should not be CN");
         assert!(!is_cn(ip("1.1.1.1")), "cloudflare dns should not be CN");
+        assert_eq!(country(ip("8.8.8.8")).as_deref(), Some("US"));
+        assert_eq!(country(ip("1.1.1.1")).as_deref(), Some("AU"));
+    }
+
+    #[test]
+    fn precise_country_codes() {
+        assert_eq!(country(ip("180.101.51.73")).as_deref(), Some("CN"));
+        assert_eq!(country(ip("1.1.1.1")).as_deref(), Some("AU"));
+        assert_eq!(country(ip("8.8.8.8")).as_deref(), Some("US"));
     }
 }

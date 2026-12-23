@@ -5,6 +5,7 @@ pub mod proxy;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, Mutex};
@@ -27,10 +28,14 @@ enum Upstream {
     },
 }
 
+/// 空闲 UDP 会话超时；超时后释放上游 socket / 中继任务。
+const SESSION_IDLE: Duration = Duration::from_secs(60);
+
 /// 每个客户端五元组对应的上游 UDP 会话。
 struct Session {
     target: (String, u16),
     upstream: Upstream,
+    last_used: Instant,
 }
 
 /// UDP 会话表：按客户端地址隔离上游 socket，保证回包准确投递。
@@ -62,9 +67,11 @@ impl UdpSessions {
     {
         let tkey = (target.host.clone(), target.port);
         {
-            let map = self.map.lock().await;
-            if let Some(s) = map.get(&key) {
+            let mut map = self.map.lock().await;
+            map.retain(|_, s| s.last_used.elapsed() < SESSION_IDLE);
+            if let Some(s) = map.get_mut(&key) {
                 if s.target == tkey {
+                    s.last_used = Instant::now();
                     return match &s.upstream {
                         Upstream::Direct { upstream, dest } => {
                             upstream.send_to(payload, *dest).await?;
@@ -125,6 +132,7 @@ impl UdpSessions {
                 Session {
                     target: tkey,
                     upstream,
+                    last_used: Instant::now(),
                 },
             );
             match map.get(&key).map(|s| &s.upstream) {

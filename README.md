@@ -2,7 +2,7 @@
 
 一个轻量的纯 Rust 代理内核，兼容 Clash 配置。可以直接在 Linux 上跑命令行，也能嵌进 Android 应用，通过 VpnService 接管整机流量。
 
-当前版本 **0.5.16**，在 Mihomo Proxy 中以 **Dance RS+Smart+钉钉直连** 作为唯一预置内核分发。
+当前版本 **0.5.17**，在 Mihomo Proxy 中以 **Dance RS+Smart+钉钉直连** 作为唯一预置内核分发。
 
 ## 它有什么不一样
 
@@ -11,6 +11,8 @@
 - **支持钉钉直连**：HTTP 出站支持 `With-At`、`Baidu-Direct`、`del-host` 与自定义 CONNECT 路径。`With-At: im.dingtalk.com` 会直接改写 CONNECT 目标行，且不会把该请求头泄漏出去。
 - **TUN 稳得住**：Android VpnService fd + smoltcp 用户态 TCP/IP 栈，160 个 TCP 槽位，启用 RFC 9438 CUBIC 拥塞控制，配合 TIME_WAIT 立即回收、关闭宽限期与握手超时，避免槽位耗尽刷屏。
 - **连接看得见**：`/connections` 返回真实活跃连接，包含命中规则、代理链与上下行字节，支持按 ID 断开或一键清空。
+- **GeoIP 精确分流**：随内核打包 GeoLite2-Country 数据库，按国家码精确匹配（支持 `CN` / `US` / `!CN` 等写法），不再用粗粒度 /8 网段近似；也可在工作目录放同名 `.mmdb` 覆盖更新。
+- **UDP 也能走代理**：SOCKS5 UDP ASSOCIATE 与 TUN 的 UDP/DNS 均可经 SOCKS5、Shadowsocks（AEAD / 2022）、VLESS、WireGuard 出站中继，会话按空闲时间自动回收。
 - **订阅更宽容**：配置里不认识的协议或代理组会跳过，不会因为一条不支持的节点让整份订阅加载失败。
 
 ## 能力一览
@@ -22,7 +24,8 @@
 | 传输与 TLS | rustls + webpki-roots，`tls` / `sni` / `skip-cert-verify`，VMess / VLESS 支持 TCP、WebSocket 传输，VLESS 配置层兼容 Reality / XTLS Vision 字段 |
 | 代理组 | `select` / `url-test` / `fallback` / `load-balance` / `smart` / `relay` |
 | DNS | fake-ip（198.18.0.0/16 映射与域名还原）、上游转发、fallback、`fake-ip-filter` |
-| 路由 | `DOMAIN` / `DOMAIN-SUFFIX` / `DOMAIN-KEYWORD` / `DOMAIN-REGEX` / `IP-CIDR` / `GEOIP` / `GEOSITE` / `DST-PORT` / `SRC-IP-CIDR` / `MATCH` + `REJECT`，支持 rule-providers |
+| 路由 | `DOMAIN` / `DOMAIN-SUFFIX` / `DOMAIN-KEYWORD` / `DOMAIN-REGEX` / `IP-CIDR` / `GEOIP`（maxminddb 精确国家码，含 `!` 取反）/ `GEOSITE` / `DST-PORT` / `SRC-IP-CIDR` / `MATCH` + `REJECT`，支持 rule-providers |
+| UDP 出站中继 | SOCKS5 UDP ASSOCIATE、Shadowsocks AEAD / SS2022、VLESS（Command 2 长度前缀包）、WireGuard；TUN 下 UDP/DNS 同样按规则分流 |
 | 控制接口 | `/version`、`/configs`、`/connections`、`/proxies`、`/rules`、`/providers/proxies`、`/traffic`、`/logs`、`/memory`；支持切组、延迟测试、断开连接 |
 | Android | `cargo-ndk` 编出 arm64-v8a / armeabi-v7a / x86_64 的 `libdance_rs.so`，通过 JNI `ClashRs` 类接入 |
 
@@ -124,7 +127,7 @@ gzip -9 -c target/aarch64-linux-android/release/dance-rs > preset/dance-rs.gz
 
 ## 验证情况
 
-- **单元测试**：61 项（60 通过、1 忽略），覆盖配置解析、规则、GeoIP / GEOSITE、DNS、TUN 包、CUBIC 拥塞控制生效、协议编解码、Smart 选点、With-At CONNECT 等
+- **单元测试**：64 项（63 通过、1 忽略），覆盖配置解析、规则、GeoIP / GEOSITE、DNS、TUN 包、CUBIC 拥塞控制生效、VLESS UDP 中继、Smart 选点、With-At CONNECT 等
 - **TUN 端到端**：顺序 300 连接 / 并发 140 连接稳定运行，TCP 槽位正常回收，无池耗尽
 - **吞吐**：10 MB 上传 / 20 MB 下载通过
 - **Smart 与直连**：With-At CONNECT 改写与节点故障时自动切换均通过单测和联调验证
@@ -136,8 +139,13 @@ TUN 与 WireGuard 两条用户态 TCP 路径都启用了 smoltcp 0.14 的 **CUBI
 
 库本身仍有上限：SACK 仅支持单个块、RTO 下限固定 1 秒、不提供 BBR 与 TSO/GRO 卸载；每连接 32KB 缓冲是为 160 并发槽位做的内存权衡。因此高丢包场景会比之前稳定，但极端条件下仍不及 Linux 内核协议栈。
 
+## GeoIP 与 UDP 转发
+
+GeoIP 使用 `maxminddb` 读取随二进制打包的 `geoip/GeoLite2-Country.mmdb`（约 3.3 MB，无需联网）。`GEOIP,CN` 按 ISO 国家码精确命中，也支持 `GEOIP,US`、`GEOIP,!CN`；若工作目录（CLI `-d` 指定）放有同名 `GeoLite2-Country.mmdb`，启动时自动优先加载，便于更新数据库。
+
+UDP 转发按客户端五元组维护上游会话，空闲 60 秒自动回收；SOCKS5 回包会校验目标地址避免串包。出站中继支持 SOCKS5、Shadowsocks（AEAD / 2022）、VLESS（Command 2 + 2 字节长度前缀）与 WireGuard；不支持 UDP 的节点不会静默回退直连，避免流量泄漏。
+
 ## 已知边界
 
-- `GEOIP` 使用内置粗粒度 CN 网段，精确分流需要接入 maxminddb。
-- 出站代理的 UDP 转发尚不完整，TUN 下的 UDP/DNS 转发不受影响。
+- VMess / Trojan / Hysteria2 / TuIC 的 UDP 出站中继暂不支持（分别需要 mux/XUDP 或 QUIC UDP 隧道）；选中这些节点时 UDP 会被丢弃而非回退直连。
 - 许可证：GPL-3.0。

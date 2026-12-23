@@ -167,13 +167,17 @@ async fn rule_matches_inner(
         }
         RuleKind::GeoIp => match resolve_host(host).await {
             Ok(ip) => {
-                let cn = geoip::is_cn(ip);
-                tracing::debug!("geoip {host} -> {ip}, is_cn={cn}");
-                if rule.payload.eq_ignore_ascii_case("CN") {
-                    cn
-                } else {
-                    false
-                }
+                let code = geoip::country(ip);
+                tracing::debug!("geoip {host} -> {ip}, country={code:?}");
+                let want = rule.payload.trim();
+                let (want, negate) = match want.strip_prefix('!') {
+                    Some(rest) => (rest, true),
+                    None => (want, false),
+                };
+                let hit = code
+                    .as_deref()
+                    .is_some_and(|c| c.eq_ignore_ascii_case(want));
+                if negate { !hit } else { hit }
             }
             Err(e) => {
                 tracing::debug!("geoip resolve {host} failed: {e}");
