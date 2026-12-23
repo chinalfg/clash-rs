@@ -405,6 +405,12 @@ impl Core {
                     url,
                     interval,
                     ..
+                }
+                | ProxyGroup::Smart {
+                    name,
+                    proxies,
+                    url,
+                    interval,
                 } => Some((
                     name.clone(),
                     url.clone(),
@@ -437,7 +443,7 @@ impl Core {
         target: &Target,
         meta: &ConnMeta,
     ) -> anyhow::Result<Resolved> {
-        Ok(self.select_with_rule(target, meta).await?.0)
+        Ok(self.select_with_rule(target, meta, &[]).await?.0)
     }
 
     /// 同 select_resolved，但额外返回命中的规则（供连接列表展示）。
@@ -445,6 +451,7 @@ impl Core {
         &self,
         target: &Target,
         meta: &ConnMeta,
+        exclude: &[String],
     ) -> anyhow::Result<(Resolved, crate::router::RuleHit)> {
         // 嗅探域名只参与路由；override-destination 时也用作选节点哈希键。
         let route_host = meta.sniffed_host.as_deref().unwrap_or(&target.host);
@@ -499,6 +506,7 @@ impl Core {
         let pick = PickContext {
             host: route_host,
             health: Some(&self.health),
+            exclude,
         };
         let resolved = resolve(&selected, &self.proxies, &self.groups, &sel, &pick)?;
         tracing::debug!("{}:{} -> {selected}", target.host, target.port);
@@ -511,47 +519,89 @@ impl Core {
         target: &Target,
         meta: &ConnMeta,
     ) -> anyhow::Result<TrackedConn> {
-        let (resolved, hit) = self.select_with_rule(target, meta).await?;
-        let dial_target;
-        let dial = if self.sniffer.override_destination {
-            match &meta.sniffed_host {
-                Some(host) => {
-                    dial_target = Target {
-                        host: host.clone(),
-                        port: target.port,
-                    };
-                    &dial_target
+        let has_smart = self
+            .groups
+            .values()
+            .any(|g| matches!(g, ProxyGroup::Smart { .. }));
+        let attempts = if has_smart { 3 } else { 1 };
+        let mut excluded: Vec<String> = Vec::new();
+        let mut last_err = None;
+        for attempt in 0..attempts {
+            let (resolved, hit) = match self.select_with_rule(target, meta, &excluded).await {
+                Ok(v) => v,
+                Err(e) => {
+                    if last_err.is_some() {
+                        break;
+                    }
+                    return Err(e);
                 }
-                None => target,
+            };
+            let dial_target;
+            let dial = if self.sniffer.override_destination {
+                match &meta.sniffed_host {
+                    Some(host) => {
+                        dial_target = Target {
+                            host: host.clone(),
+                            port: target.port,
+                        };
+                        &dial_target
+                    }
+                    None => target,
+                }
+            } else {
+                target
+            };
+            let chains: Vec<String> = match &resolved {
+                Resolved::Single(p) => vec![p.name().to_string()],
+                Resolved::Relay(chain) => chain.iter().map(|p| p.name().to_string()).collect(),
+            };
+            let t0 = now_ms();
+            let inner = match &resolved {
+                Resolved::Single(proxy) => connect_outbound(proxy, dial).await,
+                Resolved::Relay(chain) => connect_relay(chain, dial).await,
+            };
+            match inner {
+                Ok(inner) => {
+                    let elapsed = now_ms().saturating_sub(t0);
+                    for name in &chains {
+                        self.health.note_success(name, elapsed);
+                    }
+                    let record = open_connection(
+                        target.host.clone(),
+                        target.port,
+                        meta.inbound.as_deref().unwrap_or("TUN"),
+                        meta.src_ip,
+                        meta.sniffed_host.clone(),
+                        self.dns_state.as_ref().map(|_| "fake-ip".to_string()),
+                        hit.kind.to_string(),
+                        hit.payload,
+                        chains,
+                    );
+                    let id = record.id;
+                    return Ok(TrackedConn {
+                        inner,
+                        record,
+                        guard: ConnGuard { id },
+                    });
+                }
+                Err(e) => {
+                    for name in &chains {
+                        self.health.note_failure(name);
+                    }
+                    if let Some(first) = chains.first() {
+                        if !excluded.contains(first) {
+                            excluded.push(first.clone());
+                        }
+                    }
+                    last_err = Some(e);
+                    if attempt + 1 >= attempts {
+                        break;
+                    }
+                    tracing::debug!("smart retry {} after connect failure", attempt + 1);
+                }
             }
-        } else {
-            target
-        };
-        let chains: Vec<String> = match &resolved {
-            Resolved::Single(p) => vec![p.name().to_string()],
-            Resolved::Relay(chain) => chain.iter().map(|p| p.name().to_string()).collect(),
-        };
-        let inner = match &resolved {
-            Resolved::Single(proxy) => connect_outbound(proxy, dial).await?,
-            Resolved::Relay(chain) => connect_relay(chain, dial).await?,
-        };
-        let record = open_connection(
-            target.host.clone(),
-            target.port,
-            meta.inbound.as_deref().unwrap_or("TUN"),
-            meta.src_ip,
-            meta.sniffed_host.clone(),
-            self.dns_state.as_ref().map(|_| "fake-ip".to_string()),
-            hit.kind.to_string(),
-            hit.payload,
-            chains,
-        );
-        let id = record.id;
-        Ok(TrackedConn {
-            inner,
-            record,
-            guard: ConnGuard { id },
-        })
+        }
+        Err(last_err.unwrap_or_else(|| anyhow::anyhow!("connect failed")))
     }
 
     /// 单节点版选择（UDP 等不支持 relay 的路径；relay 组取最后一跳）。
@@ -767,6 +817,7 @@ impl Core {
                 ProxyGroup::UrlTest { .. } => "URLTest",
                 ProxyGroup::Fallback { .. } => "Fallback",
                 ProxyGroup::LoadBalance { .. } => "LoadBalance",
+                ProxyGroup::Smart { .. } => "Smart",
                 ProxyGroup::Relay { .. } => "Relay",
             };
             map.insert(
@@ -829,6 +880,7 @@ impl Core {
             let pick = PickContext {
                 host: "",
                 health: Some(&self.health),
+                exclude: &[],
             };
             return resolve(name, &self.proxies, &self.groups, &selected, &pick)
                 .ok()
@@ -856,6 +908,10 @@ impl Core {
                 .filter_map(|m| self.health.delay(m).filter(|d| *d > 0).map(|d| (d, m)))
                 .min_by_key(|(d, _)| *d)
                 .map(|(_, m)| m.clone())
+                .unwrap_or_else(|| members.first().cloned().unwrap_or_default()),
+            ProxyGroup::Smart { .. } => self
+                .health
+                .pick_smart(name, &members, "", &[])
                 .unwrap_or_else(|| members.first().cloned().unwrap_or_default()),
             _ => sel
                 .get(name)

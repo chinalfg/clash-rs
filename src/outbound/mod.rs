@@ -404,13 +404,21 @@ pub async fn connect_outbound_via(
             Ok(OutboundConn::Plain(ProxyStream::Boxed(stream)))
         }
         Proxy::Http {
-            username, password, ..
+            username,
+            password,
+            headers,
+            path,
+            del_host,
+            ..
         } => {
             let node = http::HttpNode {
                 server: String::new(),
                 port: 0,
                 username: username.clone(),
                 password: password.clone(),
+                headers: headers.clone(),
+                path: path.clone(),
+                del_host: *del_host,
             };
             let stream = http::handshake(via, &node, target).await?;
             Ok(OutboundConn::Plain(ProxyStream::Boxed(stream)))
@@ -666,6 +674,9 @@ pub async fn connect_outbound(proxy: &Proxy, target: &Target) -> anyhow::Result<
             port,
             username,
             password,
+            headers,
+            path,
+            del_host,
             ..
         } => {
             let node = http::HttpNode {
@@ -673,6 +684,9 @@ pub async fn connect_outbound(proxy: &Proxy, target: &Target) -> anyhow::Result<
                 port: *port,
                 username: username.clone(),
                 password: password.clone(),
+                headers: headers.clone(),
+                path: path.clone(),
+                del_host: *del_host,
             };
             Ok(OutboundConn::Plain(ProxyStream::Tcp(
                 http::connect(&node, target).await?,

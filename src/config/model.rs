@@ -406,7 +406,7 @@ pub enum Proxy {
         #[serde(default)]
         password: Option<String>,
     },
-    /// HTTP 上游代理。
+    /// HTTP 上游代理（支持 With-At 钉钉直连等自定义 CONNECT 头）。
     #[serde(rename = "http")]
     Http {
         name: String,
@@ -416,6 +416,12 @@ pub enum Proxy {
         username: Option<String>,
         #[serde(default)]
         password: Option<String>,
+        #[serde(default)]
+        headers: HashMap<String, String>,
+        #[serde(default)]
+        path: Option<String>,
+        #[serde(default, alias = "del_host", rename = "del-host")]
+        del_host: bool,
     },
     /// VMess（AEAD，支持 TCP / WebSocket 传输）。
     #[serde(rename = "vmess")]
@@ -721,6 +727,17 @@ pub enum ProxyGroup {
         #[serde(default = "default_lb_strategy")]
         strategy: String,
     },
+    /// 轻量智能选点：延迟 + 抖动 + 失败退避 + 黏性，自动择优与故障切换。
+    #[serde(rename = "smart", alias = "Smart")]
+    Smart {
+        name: String,
+        #[serde(default)]
+        proxies: Vec<String>,
+        #[serde(default)]
+        url: String,
+        #[serde(default)]
+        interval: u64,
+    },
     /// 链式代理：依次经组内节点转发（前一跳连到后一跳的服务器）。
     #[serde(rename = "relay")]
     Relay {
@@ -768,6 +785,7 @@ impl ProxyGroup {
             | ProxyGroup::UrlTest { name, .. }
             | ProxyGroup::Fallback { name, .. }
             | ProxyGroup::LoadBalance { name, .. }
+            | ProxyGroup::Smart { name, .. }
             | ProxyGroup::Relay { name, .. } => name,
         }
     }
@@ -778,6 +796,7 @@ impl ProxyGroup {
             | ProxyGroup::UrlTest { proxies, .. }
             | ProxyGroup::Fallback { proxies, .. }
             | ProxyGroup::LoadBalance { proxies, .. }
+            | ProxyGroup::Smart { proxies, .. }
             | ProxyGroup::Relay { proxies, .. } => proxies,
         }
     }
