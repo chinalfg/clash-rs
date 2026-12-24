@@ -1,6 +1,6 @@
 [package]
 name = "dance-rs"
-version = "0.5.17"
+version = "0.5.18"
 edition = "2021"
 description = "A Clash-compatible proxy core written in Rust"
 license = "GPL-3.0-only"
@@ -10,7 +10,7 @@ members = ["vendor/meta-config", "vendor/meta-protocol"]
 resolver = "2"
 
 [workspace.package]
-version = "0.5.17"
+version = "0.5.18"
 edition = "2024"
 rust-version = "1.93"
 license = "GPL-3.0-only"
