@@ -63,6 +63,7 @@ pub struct VmessNode {
     pub skip_cert_verify: bool,
     pub network: String,
     pub ws_opts: meta_config::WsOptions,
+    pub http_opts: Option<crate::config::HttpOpts>,
 }
 
 /// 已建立、完成 VMess 握手的连接。
@@ -100,6 +101,54 @@ impl VmessConn {
         } else {
             base
         };
+        let mut base = base;
+        if let Some(http) = &node.http_opts {
+            // TCP HTTP 伪装：发 HTTP 请求后立刻继续 VMess 握手，
+            // 服务端响应头在后台桥接任务里读掉（等它会死锁）。
+            let method = http.method.as_deref().unwrap_or("GET");
+            let path = http.path.first().map(String::as_str).unwrap_or("/");
+            let mut req = format!("{method} {path} HTTP/1.1\r\n");
+            let mut has_host = false;
+            for (k, vs) in &http.headers {
+                if k.eq_ignore_ascii_case("host") { has_host = true; }
+                for v in vs { req.push_str(&format!("{k}: {v}\r\n")); }
+            }
+            if !has_host {
+                req.push_str(&format!("Host: {}\r\n", node.server));
+            }
+            req.push_str("Connection: keep-alive\r\n\r\n");
+            base.write_all(req.as_bytes()).await?;
+            base.flush().await?;
+            let (mut rd, mut wr) = tokio::io::split(base);
+            let (client, server) = tokio::io::duplex(64 * 1024);
+            let (mut server_rd, mut server_wr) = tokio::io::split(server);
+            // 上行立刻转发（VMess 头不能等响应头，否则死锁）。
+            tokio::spawn(async move {
+                let _ = tokio::io::copy(&mut server_rd, &mut wr).await;
+                let _ = wr.shutdown().await;
+            });
+            tokio::spawn(async move {
+                let mut buf = Vec::with_capacity(1024);
+                let mut chunk = [0u8; 1024];
+                loop {
+                    match rd.read(&mut chunk).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => {
+                            buf.extend_from_slice(&chunk[..n]);
+                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                let extra = buf.split_off(pos + 4);
+                                if !extra.is_empty() && server_wr.write_all(&extra).await.is_err() { return; }
+                                break;
+                            }
+                            if buf.len() > 32 * 1024 { return; }
+                        }
+                    }
+                }
+                let _ = tokio::io::copy(&mut rd, &mut server_wr).await;
+                let _ = server_wr.shutdown().await;
+            });
+            base = Box::new(client);
+        }
         let mut stream: meta_protocol::BoxStream = if node.network.eq_ignore_ascii_case("ws") {
             let authority = format!("{}:{}", node.server, node.port);
             let (ws, _) = meta_protocol::websocket::connect(

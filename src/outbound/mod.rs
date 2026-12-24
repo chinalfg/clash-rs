@@ -545,6 +545,7 @@ async fn connect_encrypted_via(
             skip_cert_verify,
             network,
             ws_opts,
+            http_opts,
             ..
         } => {
             let node = vmess::VmessNode {
@@ -556,6 +557,7 @@ async fn connect_encrypted_via(
                 skip_cert_verify: *skip_cert_verify,
                 network: network.clone().unwrap_or_else(|| "tcp".to_string()),
                 ws_opts: ws_opts.as_ref().map(|o| o.to_meta()).unwrap_or_default(),
+                http_opts: http_opts.clone(),
             };
             Ok(OutboundConn::Vmess(
                 vmess::VmessConn::connect_over(via, &node, target).await?,
@@ -701,6 +703,7 @@ pub async fn connect_outbound(proxy: &Proxy, target: &Target) -> anyhow::Result<
             skip_cert_verify,
             network,
             ws_opts,
+            http_opts,
             ..
         } => {
             let node = vmess::VmessNode {
@@ -715,6 +718,7 @@ pub async fn connect_outbound(proxy: &Proxy, target: &Target) -> anyhow::Result<
                     .as_ref()
                     .map(|o| o.to_meta())
                     .unwrap_or_default(),
+                http_opts: http_opts.clone(),
             };
             Ok(OutboundConn::Vmess(vmess::VmessConn::connect(&node, target).await?))
         }

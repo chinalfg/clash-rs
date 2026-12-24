@@ -457,6 +457,8 @@ pub enum Proxy {
         network: Option<String>,
         #[serde(alias = "ws-opts", default)]
         ws_opts: Option<WsOpts>,
+        #[serde(alias = "http-opts", default)]
+        http_opts: Option<HttpOpts>,
     },
     /// VLESS（支持 TLS / Reality / XTLS Vision / 浏览器指纹）。
     #[serde(rename = "vless")]
@@ -584,6 +586,15 @@ pub struct RealityOpts {
     /// 订阅里可能是 `short-id: null`，用 Option 兼容。
     #[serde(alias = "short-id", default)]
     pub short_id: Option<String>,
+}
+
+/// TCP HTTP 伪装头选项（VMess tcp + type:http，mihomo http-opts）。
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct HttpOpts {
+    pub method: Option<String>,
+    pub path: Vec<String>,
+    pub headers: std::collections::HashMap<String, Vec<String>>,
 }
 
 /// WebSocket 传输选项（VMess / VLESS over ws）。
