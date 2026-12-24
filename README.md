@@ -2,7 +2,7 @@
 
 一个轻量的纯 Rust 代理内核，兼容 Clash 配置。可以直接在 Linux 上跑命令行，也能嵌进 Android 应用，通过 VpnService 接管整机流量。
 
-当前版本 **0.5.17**，在 Mihomo Proxy 中以 **Dance RS+Smart+钉钉直连** 作为唯一预置内核分发。
+当前版本 **0.5.18**，在 Mihomo Proxy 中以 **Dance RS+Smart+钉钉直连** 作为唯一预置内核分发。
 
 ## 它有什么不一样
 
@@ -13,7 +13,7 @@
 - **连接看得见**：`/connections` 返回真实活跃连接，包含命中规则、代理链与上下行字节，支持按 ID 断开或一键清空。
 - **GeoIP 精确分流**：随内核打包 GeoLite2-Country 数据库，按国家码精确匹配（支持 `CN` / `US` / `!CN` 等写法），不再用粗粒度 /8 网段近似；也可在工作目录放同名 `.mmdb` 覆盖更新。
 - **UDP 也能走代理**：SOCKS5 UDP ASSOCIATE 与 TUN 的 UDP/DNS 均可经 SOCKS5、Shadowsocks（AEAD / 2022）、VLESS、WireGuard 出站中继，会话按空闲时间自动回收。
-- **订阅更宽容**：配置里不认识的协议或代理组会跳过，不会因为一条不支持的节点让整份订阅加载失败。
+- **订阅更宽容**：配置里不认识的协议、代理组或规则会跳过，不会因为一条不支持的节点让整份订阅加载失败；跳过项会汇总成可读警告，可在「配置校验」中查看。
 
 ## 能力一览
 
@@ -26,7 +26,7 @@
 | DNS | fake-ip（198.18.0.0/16 映射与域名还原）、上游转发、fallback、`fake-ip-filter` |
 | 路由 | `DOMAIN` / `DOMAIN-SUFFIX` / `DOMAIN-KEYWORD` / `DOMAIN-REGEX` / `IP-CIDR` / `GEOIP`（maxminddb 精确国家码，含 `!` 取反）/ `GEOSITE` / `DST-PORT` / `SRC-IP-CIDR` / `MATCH` + `REJECT`，支持 rule-providers |
 | UDP 出站中继 | SOCKS5 UDP ASSOCIATE、Shadowsocks AEAD / SS2022、VLESS（Command 2 长度前缀包）、WireGuard；TUN 下 UDP/DNS 同样按规则分流 |
-| 控制接口 | `/version`、`/configs`、`/connections`、`/proxies`、`/rules`、`/providers/proxies`、`/traffic`、`/logs`、`/memory`；支持切组、延迟测试、断开连接 |
+| 控制接口 | `/version`、`/configs`、`/config/warnings`、`/connections`、`/proxies`、`/rules`、`/providers/proxies`、`/traffic`、`/logs`、`/memory`；支持切组、延迟测试、断开连接 |
 | Android | `cargo-ndk` 编出 arm64-v8a / armeabi-v7a / x86_64 的 `libdance_rs.so`，通过 JNI `ClashRs` 类接入 |
 
 ## 工作流程
@@ -67,7 +67,7 @@ cargo build --release
 #   [WARN] 规则类型 URL-REGEX 不支持，已忽略
 ```
 
-运行期间也可通过控制接口 `GET /config/warnings` 获取同样的 JSON 报告（含 `usableProxies`、`unsupportedProxies`、`unknownRules`、`warnings`）。
+运行期间也可通过控制接口 `GET /config/warnings` 获取同样的报告（含 `usableProxies`、`unsupportedProxies`、`unknownRules`、`warnings`），Mihomo Proxy 首页的「配置校验」入口即读取此接口。
 
 ### Smart 与钉钉直连示例
 
@@ -140,7 +140,7 @@ gzip -9 -c target/aarch64-linux-android/release/dance-rs > preset/dance-rs.gz
 
 ## 验证情况
 
-- **单元测试**：64 项（63 通过、1 忽略），覆盖配置解析、规则、GeoIP / GEOSITE、DNS、TUN 包、CUBIC 拥塞控制生效、VLESS UDP 中继、Smart 选点、With-At CONNECT 等
+- **单元测试**：65 项（64 通过、1 忽略），覆盖配置解析、配置校验警告收集、规则、GeoIP / GEOSITE、DNS、TUN 包、CUBIC 拥塞控制生效、VLESS UDP 中继、Smart 选点、With-At CONNECT 等
 - **TUN 端到端**：顺序 300 连接 / 并发 140 连接稳定运行，TCP 槽位正常回收，无池耗尽
 - **吞吐**：10 MB 上传 / 20 MB 下载通过
 - **Smart 与直连**：With-At CONNECT 改写与节点故障时自动切换均通过单测和联调验证

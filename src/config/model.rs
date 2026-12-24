@@ -1011,7 +1011,7 @@ impl FromStr for Rule {
             "MATCH" => RuleKind::Match,
             _ => {
                 if !kind_str.is_empty() {
-                    push_config_warning(format!("规则类型 {kind_str} 不支持，已忽略"));
+                    push_config_warning(format!("规则类型 {kind_str} 不支持，已跳过"));
                 }
                 RuleKind::Unknown
             }
