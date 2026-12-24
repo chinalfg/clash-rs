@@ -53,6 +53,78 @@ impl VmessSecurity {
     }
 }
 
+/// VMess TLS SNI：优先使用显式配置的 sni / servername 覆盖，否则回退服务器地址。
+pub(crate) fn effective_sni<'a>(node: &'a VmessNode) -> &'a str {
+    node.sni
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(node.server.as_str())
+}
+
+/// 构造 TCP HTTP 伪装请求头；对大小写不敏感的同名头去重（精确 `Host` 优先），避免重复 Host 导致服务端拒绝。
+pub(crate) fn build_http_masquerade_request(
+    http: &crate::config::HttpOpts,
+    fallback_host: &str,
+) -> String {
+    let method = http
+        .method
+        .as_deref()
+        .filter(|m| !m.is_empty() && !m.contains(['\r', '\n', ' ']))
+        .unwrap_or("GET");
+    let path = http
+        .path
+        .first()
+        .map(String::as_str)
+        .filter(|p| !p.is_empty() && !p.contains(['\r', '\n']))
+        .unwrap_or("/");
+    let mut entries: Vec<(&String, &Vec<String>)> = http.headers.iter().collect();
+    entries.sort_by(|a, b| {
+        let al = a.0.to_ascii_lowercase();
+        let bl = b.0.to_ascii_lowercase();
+        al.cmp(&bl).then_with(|| {
+            let ae = a.0 == "Host";
+            let be = b.0 == "Host";
+            be.cmp(&ae).then_with(|| a.0.cmp(b.0))
+        })
+    });
+    let mut seen = std::collections::HashSet::new();
+    let mut lines = String::new();
+    let mut has_host = false;
+    for (k, vs) in entries {
+        let kl = k.to_ascii_lowercase();
+        if kl.is_empty()
+            || k.contains(['\r', '\n', ':'])
+            || !seen.insert(kl.clone())
+        {
+            continue;
+        }
+        if kl == "host" {
+            has_host = true;
+        }
+        for v in vs {
+            if !v.contains(['\r', '\n']) {
+                lines.push_str(&format!("{k}: {v}\r\n"));
+            }
+        }
+    }
+    let mut req = format!("{method} {path} HTTP/1.1\r\n");
+    if has_host {
+        req.push_str(&lines);
+        if !seen.contains("connection") {
+            req.push_str("Connection: keep-alive\r\n");
+        }
+    } else {
+        req.push_str(&format!("Host: {fallback_host}\r\n"));
+        req.push_str(&lines);
+        if !seen.contains("connection") {
+            req.push_str("Connection: keep-alive\r\n");
+        }
+    }
+    req.push_str("\r\n");
+    req
+}
+
 /// VMess 节点连接参数。
 pub struct VmessNode {
     pub server: String,
@@ -62,6 +134,7 @@ pub struct VmessNode {
     pub tls: bool,
     pub skip_cert_verify: bool,
     pub network: String,
+    pub sni: Option<String>,
     pub ws_opts: meta_config::WsOptions,
     pub http_opts: Option<crate::config::HttpOpts>,
 }
@@ -94,29 +167,21 @@ impl VmessConn {
         node: &VmessNode,
         target: &Target,
     ) -> anyhow::Result<Self> {
+        let tls_name = effective_sni(node);
         let base: meta_protocol::BoxStream = if node.tls {
             Box::new(
-                super::tls::connect_any(base, &node.server, node.skip_cert_verify).await?,
+                super::tls::connect_any(base, tls_name, node.skip_cert_verify).await?,
             )
         } else {
             base
         };
         let mut base = base;
-        if let Some(http) = &node.http_opts {
+        if node.http_opts.is_some() || node.network.eq_ignore_ascii_case("http") {
             // TCP HTTP 伪装：发 HTTP 请求后立刻继续 VMess 握手，
             // 服务端响应头在后台桥接任务里读掉（等它会死锁）。
-            let method = http.method.as_deref().unwrap_or("GET");
-            let path = http.path.first().map(String::as_str).unwrap_or("/");
-            let mut req = format!("{method} {path} HTTP/1.1\r\n");
-            let mut has_host = false;
-            for (k, vs) in &http.headers {
-                if k.eq_ignore_ascii_case("host") { has_host = true; }
-                for v in vs { req.push_str(&format!("{k}: {v}\r\n")); }
-            }
-            if !has_host {
-                req.push_str(&format!("Host: {}\r\n", node.server));
-            }
-            req.push_str("Connection: keep-alive\r\n\r\n");
+            let default_opts = crate::config::HttpOpts::default();
+            let http = node.http_opts.as_ref().unwrap_or(&default_opts);
+            let req = build_http_masquerade_request(http, tls_name);
             base.write_all(req.as_bytes()).await?;
             base.flush().await?;
             let (mut rd, mut wr) = tokio::io::split(base);
@@ -150,7 +215,7 @@ impl VmessConn {
             base = Box::new(client);
         }
         let mut stream: meta_protocol::BoxStream = if node.network.eq_ignore_ascii_case("ws") {
-            let authority = format!("{}:{}", node.server, node.port);
+            let authority = format!("{}:{}", tls_name, node.port);
             let (ws, _) = meta_protocol::websocket::connect(
                 Box::new(base) as meta_protocol::BoxStream,
                 &authority,
@@ -636,5 +701,36 @@ mod tests {
         let second = Md5::digest(first);
         assert_eq!(&k[..16], first.as_slice());
         assert_eq!(&k[16..], second.as_slice());
+    }
+}
+
+
+#[cfg(test)]
+mod masquerade_tests {
+    use super::*;
+
+    #[test]
+    fn http_request_dedups_host_case_insensitively() {
+        let mut headers = std::collections::HashMap::new();
+        headers.insert("host".to_string(), vec!["old.example.com".to_string()]);
+        headers.insert("Host".to_string(), vec!["front.example.com".to_string()]);
+        let opts = crate::config::HttpOpts {
+            method: Some("GET".into()),
+            path: vec!["/m".into()],
+            headers,
+        };
+        let req = build_http_masquerade_request(&opts, "fallback.example.com");
+        assert_eq!(req.matches("Host:").count() + req.matches("host:").count(), 1, "{req}");
+        assert!(req.contains("Host: front.example.com\r\n"), "{req}");
+        assert!(!req.contains("old.example.com"), "{req}");
+        assert_eq!(req.matches("Connection:").count(), 1);
+    }
+
+    #[test]
+    fn http_request_fallback_host_and_empty_opts() {
+        let opts = crate::config::HttpOpts::default();
+        let req = build_http_masquerade_request(&opts, "front.example.com");
+        assert!(req.starts_with("GET / HTTP/1.1\r\n"), "{req}");
+        assert!(req.contains("Host: front.example.com\r\n"), "{req}");
     }
 }

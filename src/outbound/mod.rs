@@ -544,10 +544,18 @@ async fn connect_encrypted_via(
             tls,
             skip_cert_verify,
             network,
+            servername,
+            sni,
             ws_opts,
             http_opts,
             ..
         } => {
+            let sni_override = sni
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .or_else(|| servername.as_deref().map(str::trim).filter(|v| !v.is_empty()))
+                .map(str::to_string);
             let node = vmess::VmessNode {
                 server: server.clone(),
                 port: *port,
@@ -556,6 +564,7 @@ async fn connect_encrypted_via(
                 tls: *tls,
                 skip_cert_verify: *skip_cert_verify,
                 network: network.clone().unwrap_or_else(|| "tcp".to_string()),
+                sni: sni_override,
                 ws_opts: ws_opts.as_ref().map(|o| o.to_meta()).unwrap_or_default(),
                 http_opts: http_opts.clone(),
             };
@@ -702,10 +711,18 @@ pub async fn connect_outbound(proxy: &Proxy, target: &Target) -> anyhow::Result<
             tls,
             skip_cert_verify,
             network,
+            servername,
+            sni,
             ws_opts,
             http_opts,
             ..
         } => {
+            let sni_override = sni
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .or_else(|| servername.as_deref().map(str::trim).filter(|v| !v.is_empty()))
+                .map(str::to_string);
             let node = vmess::VmessNode {
                 server: server.clone(),
                 port: *port,
@@ -714,6 +731,7 @@ pub async fn connect_outbound(proxy: &Proxy, target: &Target) -> anyhow::Result<
                 tls: *tls,
                 skip_cert_verify: *skip_cert_verify,
                 network: network.clone().unwrap_or_else(|| "tcp".to_string()),
+                sni: sni_override,
                 ws_opts: ws_opts
                     .as_ref()
                     .map(|o| o.to_meta())

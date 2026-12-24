@@ -455,6 +455,10 @@ pub enum Proxy {
         udp: bool,
         #[serde(default)]
         network: Option<String>,
+        #[serde(default)]
+        servername: Option<String>,
+        #[serde(default)]
+        sni: Option<String>,
         #[serde(alias = "ws-opts", default)]
         ws_opts: Option<WsOpts>,
         #[serde(alias = "http-opts", default)]
@@ -588,12 +592,88 @@ pub struct RealityOpts {
     pub short_id: Option<String>,
 }
 
+/// 兼容单个字符串或字符串列表（如 `path: /ws` 与 `path: [/ws]`）。
+fn de_string_or_vec<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_yaml::Value>::deserialize(deserializer)?;
+    Ok(match value {
+        None | Some(serde_yaml::Value::Null) => Vec::new(),
+        Some(serde_yaml::Value::Sequence(items)) => items
+            .into_iter()
+            .filter_map(yaml_scalar_to_string)
+            .collect(),
+        Some(other) => yaml_scalar_to_string(other).into_iter().collect(),
+    })
+}
+
+fn yaml_scalar_to_string(v: serde_yaml::Value) -> Option<String> {
+    match v {
+        serde_yaml::Value::String(s) => Some(s),
+        serde_yaml::Value::Number(n) => Some(n.to_string()),
+        serde_yaml::Value::Bool(b) => Some(b.to_string()),
+        _ => None,
+    }
+}
+
+/// HTTP 头多值形式：接受 `Host: example.com` 或 `Host: [example.com]`。
+fn de_headers_multi<'de, D>(
+    deserializer: D,
+) -> Result<std::collections::HashMap<String, Vec<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_yaml::Value>::deserialize(deserializer)?;
+    let mut out = std::collections::HashMap::new();
+    if let Some(serde_yaml::Value::Mapping(map)) = value {
+        for (k, v) in map {
+            let Some(key) = k.as_str().map(str::to_string) else { continue };
+            let vals = match v {
+                serde_yaml::Value::Sequence(items) => {
+                    items.into_iter().filter_map(yaml_scalar_to_string).collect()
+                }
+                other => yaml_scalar_to_string(other).into_iter().collect(),
+            };
+            out.insert(key, vals);
+        }
+    }
+    Ok(out)
+}
+
+/// WebSocket 头单值形式：兼容字符串或单元素列表，列表取第一个元素（避免多 Host 拼接）。
+fn de_headers_single<'de, D>(deserializer: D) -> Result<HashMap<String, String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_yaml::Value>::deserialize(deserializer)?;
+    let mut out = HashMap::new();
+    if let Some(serde_yaml::Value::Mapping(map)) = value {
+        for (k, v) in map {
+            let Some(key) = k.as_str().map(str::to_string) else { continue };
+            let first = match v {
+                serde_yaml::Value::Sequence(mut items) if !items.is_empty() => {
+                    yaml_scalar_to_string(items.remove(0))
+                }
+                serde_yaml::Value::Sequence(_) => None,
+                other => yaml_scalar_to_string(other),
+            };
+            if let Some(val) = first {
+                out.insert(key, val);
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// TCP HTTP 伪装头选项（VMess tcp + type:http，mihomo http-opts）。
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct HttpOpts {
     pub method: Option<String>,
+    #[serde(default, deserialize_with = "de_string_or_vec")]
     pub path: Vec<String>,
+    #[serde(default, deserialize_with = "de_headers_multi")]
     pub headers: std::collections::HashMap<String, Vec<String>>,
 }
 
@@ -602,6 +682,7 @@ pub struct HttpOpts {
 #[serde(default)]
 pub struct WsOpts {
     pub path: Option<String>,
+    #[serde(default, deserialize_with = "de_headers_single")]
     pub headers: HashMap<String, String>,
     #[serde(alias = "max-early-data")]
     pub max_early_data: Option<usize>,
@@ -623,9 +704,21 @@ impl WsOpts {
         if let Some(p) = &self.path {
             opts.path = p.clone();
         }
-        opts.headers = self
-            .headers
-            .iter()
+        // 按 key 排序并对大小写不敏感的同名头去重，精确 "Host" 优先，避免握手出现多个 Host
+        let mut entries: Vec<(&String, &String)> = self.headers.iter().collect();
+        entries.sort_by(|a, b| {
+            let al = a.0.to_ascii_lowercase();
+            let bl = b.0.to_ascii_lowercase();
+            al.cmp(&bl).then_with(|| {
+                let ae = a.0 == "Host";
+                let be = b.0 == "Host";
+                be.cmp(&ae).then_with(|| a.0.cmp(b.0))
+            })
+        });
+        let mut seen = std::collections::HashSet::new();
+        opts.headers = entries
+            .into_iter()
+            .filter(|(k, _)| seen.insert(k.to_ascii_lowercase()))
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
         if let Some(n) = self.max_early_data {
@@ -1357,5 +1450,75 @@ rule-providers:
         let provider = cfg.rule_providers.get("广告域名").unwrap();
         assert_eq!(provider.format, "mrs");
         assert_eq!(provider.behavior, "domain");
+    }
+}
+
+#[cfg(test)]
+mod host_compat_tests {
+    use super::*;
+
+    #[test]
+    fn vmess_http_opts_accepts_strings_and_lists() {
+        let text = r#"
+proxies:
+  - name: vm-http-str
+    type: vmess
+    server: 203.0.113.10
+    port: 80
+    uuid: 2d30816d-c036-4786-a4f4-165a03c47b6b
+    network: http
+    servername: front.example.com
+    http-opts:
+      path: /abc
+      headers:
+        Host: old.example.com
+  - name: vm-http-partial
+    type: vmess
+    server: 203.0.113.11
+    port: 80
+    uuid: 2d30816d-c036-4786-a4f4-165a03c47b6b
+    network: tcp
+    http-opts:
+      headers:
+        host: [old2.example.com]
+  - name: vm-ws-list-host
+    type: vmess
+    server: 203.0.113.12
+    port: 443
+    uuid: 2d30816d-c036-4786-a4f4-165a03c47b6b
+    tls: true
+    network: ws
+    ws-opts:
+      path: /ws
+      headers:
+        Host: [cdn.example.com]
+"#;
+        let cfg = Config::from_str(text).unwrap();
+        assert_eq!(cfg.proxies.len(), 3);
+        assert!(cfg.warnings.is_empty(), "{:?}", cfg.warnings);
+        match &cfg.proxies[0] {
+            Proxy::Vmess { servername, network, http_opts, .. } => {
+                assert_eq!(servername.as_deref(), Some("front.example.com"));
+                assert_eq!(network.as_deref(), Some("http"));
+                let h = http_opts.as_ref().unwrap();
+                assert_eq!(h.path, vec!["/abc"]);
+                assert_eq!(h.headers.get("Host").unwrap(), &vec!["old.example.com".to_string()]);
+            }
+            other => panic!("expected Vmess, got {other:?}"),
+        }
+        match &cfg.proxies[1] {
+            Proxy::Vmess { http_opts, .. } => {
+                let h = http_opts.as_ref().unwrap();
+                assert!(h.path.is_empty());
+                assert_eq!(h.headers.get("host").unwrap(), &vec!["old2.example.com".to_string()]);
+            }
+            other => panic!("expected Vmess, got {other:?}"),
+        }
+        match &cfg.proxies[2] {
+            Proxy::Vmess { ws_opts, .. } => {
+                assert_eq!(ws_opts.as_ref().unwrap().headers.get("Host").map(String::as_str), Some("cdn.example.com"));
+            }
+            other => panic!("expected Vmess, got {other:?}"),
+        }
     }
 }
