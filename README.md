@@ -54,7 +54,20 @@ cargo build --release
 ./target/release/dance-rs -f config.example.yaml
 ```
 
-支持 `-d <dir>` 指定工作目录、`-f <yaml>` 指定配置文件、`-v` 打印版本。启动后把系统代理设为 `127.0.0.1:7890` 即可（HTTP / SOCKS5 均可）。
+支持 `-d <dir>` 指定工作目录、`-f <yaml>` 指定配置文件、`-v` 打印版本、`-t` 只校验配置并打印警告（不启动代理）。启动后把系统代理设为 `127.0.0.1:7890` 即可（HTTP / SOCKS5 均可）。
+
+### 配置校验与警告
+
+订阅里不支持的节点、代理组或规则会被跳过而不阻塞整份配置；现在这些跳过项会汇总成可读警告，便于定位「某个节点为什么连不上」：
+
+```bash
+./target/release/dance-rs -t -f config.yaml
+# 配置校验通过：2 个节点（可用 1，跳过 1）、1 个代理组、3 条规则（未知 1）
+#   [WARN] 节点「Naive节点」类型 naive 不支持或字段不完整，已跳过
+#   [WARN] 规则类型 URL-REGEX 不支持，已忽略
+```
+
+运行期间也可通过控制接口 `GET /config/warnings` 获取同样的 JSON 报告（含 `usableProxies`、`unsupportedProxies`、`unknownRules`、`warnings`）。
 
 ### Smart 与钉钉直连示例
 

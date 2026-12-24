@@ -46,5 +46,31 @@ fn main() -> anyhow::Result<()> {
         }
     }
     let text = std::fs::read_to_string(&path)?;
+    if args.iter().any(|a| a == "-t" || a == "--test-config") {
+        let cfg = dance_rs::config::Config::from_str(&text)?;
+        let unsupported = cfg
+            .proxies
+            .iter()
+            .filter(|p| matches!(p, dance_rs::config::Proxy::Unsupported { .. }))
+            .count();
+        let unknown_rules = cfg
+            .rules
+            .iter()
+            .filter(|r| r.kind == dance_rs::config::RuleKind::Unknown)
+            .count();
+        println!(
+            "配置校验通过：{} 个节点（可用 {}，跳过 {}）、{} 个代理组、{} 条规则（未知 {}）",
+            cfg.proxies.len(),
+            cfg.proxies.len() - unsupported,
+            unsupported,
+            cfg.proxy_groups.len(),
+            cfg.rules.len(),
+            unknown_rules
+        );
+        for w in &cfg.warnings {
+            println!("  [WARN] {w}");
+        }
+        return Ok(());
+    }
     dance_rs::run_standalone(&text)
 }

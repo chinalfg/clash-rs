@@ -271,6 +271,7 @@ async fn route(method: &str, raw_path: &str, body: &[u8], core: &Arc<Core>) -> (
             json!({"version": format!("dance-rs {}", env!("CARGO_PKG_VERSION"))}),
         ),
         ("GET", "/configs") => (200, core.configs_json()),
+        ("GET", "/config/warnings") => (200, core.warnings_json()),
         ("PATCH", "/configs") | ("PUT", "/configs") => {
             if let Ok(v) = serde_json::from_slice::<Value>(body) {
                 core.apply_config_patch(&v);

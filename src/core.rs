@@ -336,6 +336,8 @@ pub struct Core {
     pub health: Arc<HealthStore>,
     /// 域名嗅探配置。
     sniffer: SnifferConfig,
+    /// 配置解析警告（不支持的节点/组/规则）。
+    config_warnings: Vec<String>,
     /// 需要健康检查的组：(组名, 探测 URL, 间隔秒, 成员)。
     health_groups: Vec<(String, String, u64, Vec<String>)>,
 }
@@ -355,6 +357,7 @@ pub struct ConnMeta {
 impl Core {
     pub fn new(cfg: Config, dns_state: Option<Arc<DnsState>>) -> Self {
         let ipv6 = cfg.ipv6;
+        let config_warnings = cfg.warnings.clone();
         let mut proxies: HashMap<String, Proxy> = cfg
             .proxies
             .into_iter()
@@ -434,6 +437,7 @@ impl Core {
             udp_sessions: Arc::new(UdpSessions::new()),
             health: Arc::new(HealthStore::new()),
             sniffer: cfg.sniffer.clone(),
+            config_warnings,
             health_groups,
         }
     }
@@ -747,6 +751,34 @@ impl Core {
             "ipv6": self.ipv6.load(Ordering::Relaxed),
             "bind-address": if self.allow_lan { "*" } else { "127.0.0.1" },
             "tun": {"enable": true, "stack": "system"}
+        })
+    }
+
+    /// 配置健康报告：可用节点数、被跳过的节点/组/规则明细，供 App 与 CLI 排障。
+    pub fn warnings_json(&self) -> Value {
+        let unsupported: Vec<String> = self
+            .proxies
+            .values()
+            .filter_map(|p| match p {
+                Proxy::Unsupported { name, kind } => Some(format!("{name} ({kind})")),
+                _ => None,
+            })
+            .collect();
+        let unknown_rules = self
+            .router
+            .rules()
+            .iter()
+            .filter(|r| r.kind == crate::config::RuleKind::Unknown)
+            .count();
+        let usable = self.proxies.len().saturating_sub(unsupported.len());
+        json!({
+            "totalProxies": self.proxies.len(),
+            "usableProxies": usable,
+            "unsupportedProxies": unsupported,
+            "proxyGroups": self.groups.len(),
+            "rules": self.router.rules().len(),
+            "unknownRules": unknown_rules,
+            "warnings": self.config_warnings,
         })
     }
 

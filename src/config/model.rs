@@ -46,6 +46,18 @@ pub struct Config {
     /// 域名嗅探配置（sniffer 段）。
     #[serde(default)]
     pub sniffer: SnifferConfig,
+    /// 配置解析期间收集的可读警告（不支持的节点/组/规则），不参与反序列化。
+    #[serde(skip)]
+    pub warnings: Vec<String>,
+}
+
+thread_local! {
+    static CONFIG_WARNINGS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// 记录一条配置警告，由 `Config::from_str` 汇总到 `Config.warnings`。
+pub(crate) fn push_config_warning(msg: String) {
+    CONFIG_WARNINGS.with(|w| w.borrow_mut().push(msg));
 }
 
 /// TUN 配置子集：只关心是否启用及传入的 fd。
@@ -288,6 +300,7 @@ impl Default for Config {
             secret: None,
             tun: None,
             sniffer: SnifferConfig::default(),
+            warnings: Vec::new(),
         }
     }
 }
@@ -300,9 +313,11 @@ impl Config {
 
     /// 从 YAML 字符串解析配置（供 Android 等内嵌宿主调用）。
     pub fn from_str(text: &str) -> anyhow::Result<Self> {
+        CONFIG_WARNINGS.with(|w| w.borrow_mut().clear());
         let mut value: serde_yaml::Value = serde_yaml::from_str(text)?;
         expand_include_all(&mut value);
-        let cfg: Config = serde_yaml::from_value(value)?;
+        let mut cfg: Config = serde_yaml::from_value(value)?;
+        cfg.warnings = CONFIG_WARNINGS.with(|w| w.borrow().clone());
         Ok(cfg)
     }
 }
@@ -635,6 +650,7 @@ where
                 return p;
             }
             tracing::warn!("unsupported proxy node: {name} ({kind})");
+            push_config_warning(format!("节点「{name}」类型 {kind} 不支持或字段不完整，已跳过"));
             Proxy::Unsupported { name, kind }
         })
         .collect())
@@ -764,6 +780,7 @@ where
                 let name = v.get("name").and_then(|n| n.as_str()).unwrap_or("?");
                 let kind = v.get("type").and_then(|t| t.as_str()).unwrap_or("?");
                 tracing::warn!("unsupported proxy group: {name} ({kind})");
+                push_config_warning(format!("代理组「{name}」类型 {kind} 不支持或字段不完整，已跳过"));
                 None
             }
         })
@@ -992,7 +1009,12 @@ impl FromStr for Rule {
             "NOT" => RuleKind::Not,
             "RULE-SET" => RuleKind::RuleSet,
             "MATCH" => RuleKind::Match,
-            _ => RuleKind::Unknown,
+            _ => {
+                if !kind_str.is_empty() {
+                    push_config_warning(format!("规则类型 {kind_str} 不支持，已忽略"));
+                }
+                RuleKind::Unknown
+            }
         };
 
         // MATCH 规则为两字段（MATCH,TARGET）；其余为三字段（TYPE,PAYLOAD,TARGET）。
@@ -1251,6 +1273,26 @@ proxy-groups:
             }
             other => panic!("expected Select, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn collects_config_warnings() {
+        let yaml = r#"
+proxies:
+  - {name: "好节点", type: ss, server: 1.2.3.4, port: 8388, cipher: aes-256-gcm, password: "p"}
+  - {name: "未知节点", type: naive, server: 1.2.3.5, port: 443}
+proxy-groups:
+  - {name: "选点", type: select, proxies: ["好节点"]}
+  - {name: "怪组", type: weird, proxies: ["好节点"]}
+rules:
+  - "DOMAIN-SUFFIX,example.com,好节点"
+  - "URL-REGEX,^https://x,REJECT"
+  - "MATCH,DIRECT"
+"#;
+        let cfg = Config::from_str(yaml).unwrap();
+        assert!(cfg.warnings.iter().any(|w| w.contains("未知节点")), "{:?}", cfg.warnings);
+        assert!(cfg.warnings.iter().any(|w| w.contains("怪组")), "{:?}", cfg.warnings);
+        assert!(cfg.warnings.iter().any(|w| w.contains("URL-REGEX")), "{:?}", cfg.warnings);
     }
 
     #[test]
