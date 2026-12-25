@@ -276,6 +276,98 @@ pub struct PickContext<'a> {
     pub health: Option<&'a HealthStore>,
     /// smart 失败重试时排除已尝试过的节点。
     pub exclude: &'a [String],
+    /// 组名 -> 展开后成员（use/filter/include-all，Core 维护）；None 时用组内 proxies。
+    pub expanded: Option<&'a HashMap<String, Vec<String>>>,
+    /// 节点名 -> dialer-proxy（前置代理）；解析时 dialer 在前组成 Relay 链。
+    pub dialers: Option<&'a HashMap<String, String>>,
+}
+
+/// 组员展开的输入快照（Core 维护，provider 刷新后重算）。
+pub struct ExpandInputs<'a> {
+    /// 全部节点名（配置顺序 + provider 顺序），include-all 用。
+    pub ordered_names: &'a [String],
+    pub proxies: &'a HashMap<String, Proxy>,
+    /// provider 名 -> 节点名列表（provider 内顺序）。
+    pub provider_nodes: &'a HashMap<String, Vec<String>>,
+    /// provider 顺序（include-all-providers 用）。
+    pub provider_order: &'a [String],
+    /// 配置内节点名集合（include-all-proxies 用，不含 provider 节点）。
+    pub base_names: &'a HashSet<String>,
+}
+
+/// 展开组员：显式 proxies + use 的 provider 节点 + include-all，
+/// filter/exclude-filter/exclude-type 只筛 use/include-all 来源成员（mihomo 语义，
+/// 显式写出的 DIRECT/组名不被筛掉）。
+pub fn expand_members(group: &ProxyGroup, inputs: &ExpandInputs<'_>) -> Vec<String> {
+    let mut result: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for m in group.members() {
+        if seen.insert(m.clone()) {
+            result.push(m.clone());
+        }
+    }
+    let mut sourced: Vec<String> = Vec::new();
+    let mut sourced_seen: HashSet<String> = HashSet::new();
+    let mut push_sourced = |name: &str, sourced: &mut Vec<String>| {
+        if sourced_seen.insert(name.to_string()) {
+            sourced.push(name.to_string());
+        }
+    };
+    for provider in group.use_providers() {
+        if let Some(nodes) = inputs.provider_nodes.get(provider) {
+            for n in nodes {
+                push_sourced(n, &mut sourced);
+            }
+        }
+    }
+    if group.include_all_proxies() {
+        for n in inputs.ordered_names {
+            if inputs.base_names.contains(n) && !n.eq_ignore_ascii_case("DIRECT") {
+                push_sourced(n, &mut sourced);
+            }
+        }
+    }
+    if group.include_all_providers() {
+        for provider in inputs.provider_order {
+            if let Some(nodes) = inputs.provider_nodes.get(provider) {
+                for n in nodes {
+                    push_sourced(n, &mut sourced);
+                }
+            }
+        }
+    }
+    let filter = group.filter().and_then(crate::provider::compile_regex);
+    let exclude_filter = group.exclude_filter().and_then(crate::provider::compile_regex);
+    let exclude_type: Vec<String> = group
+        .exclude_type()
+        .iter()
+        .map(|t| t.to_ascii_lowercase())
+        .collect();
+    for name in sourced {
+        if seen.contains(&name) {
+            continue;
+        }
+        if let Some(re) = &filter {
+            if !re.is_match(&name) {
+                continue;
+            }
+        }
+        if let Some(re) = &exclude_filter {
+            if re.is_match(&name) {
+                continue;
+            }
+        }
+        if !exclude_type.is_empty() {
+            if let Some(p) = inputs.proxies.get(&name) {
+                if exclude_type.iter().any(|t| t == &p.type_name().to_ascii_lowercase()) {
+                    continue;
+                }
+            }
+        }
+        seen.insert(name.clone());
+        result.push(name);
+    }
+    result
 }
 
 /// 把「节点名或组名」递归解析为最终节点（无健康信息时取每组第一个成员）。
@@ -298,6 +390,8 @@ pub fn resolve_groups_with_selected(
         host: "",
         health: None,
         exclude: &[],
+        expanded: None,
+        dialers: None,
     };
     match resolve(name, proxies, groups, selected, &ctx)? {
         Resolved::Single(p) => Ok(p),
@@ -317,7 +411,16 @@ pub fn resolve(
     ctx: &PickContext<'_>,
 ) -> anyhow::Result<Resolved> {
     let mut visited = HashSet::new();
-    resolve_inner(name, proxies, groups, selected, ctx, &mut visited)
+    let mut dialer_visited = HashSet::new();
+    resolve_inner(
+        name,
+        proxies,
+        groups,
+        selected,
+        ctx,
+        &mut visited,
+        &mut dialer_visited,
+    )
 }
 
 fn resolve_inner(
@@ -327,20 +430,69 @@ fn resolve_inner(
     selected: &HashMap<String, String>,
     ctx: &PickContext<'_>,
     visited: &mut HashSet<String>,
+    dialer_visited: &mut HashSet<String>,
 ) -> anyhow::Result<Resolved> {
     if let Some(group) = groups.get(name) {
         if !visited.insert(name.to_string()) {
             anyhow::bail!("proxy group loop detected at {name}");
         }
-        let result = resolve_group(name, group, proxies, groups, selected, ctx, visited);
+        let result = resolve_group(
+            name,
+            group,
+            proxies,
+            groups,
+            selected,
+            ctx,
+            visited,
+            dialer_visited,
+        );
         visited.remove(name);
         return result;
     }
-    proxies
+    let proxy = proxies
         .get(name)
         .cloned()
-        .map(Resolved::Single)
-        .ok_or_else(|| anyhow::anyhow!("proxy not found: {name}"))
+        .ok_or_else(|| anyhow::anyhow!("proxy not found: {name}"))?;
+    // dialer-proxy：前置代理（节点或组）先解析，组成 Relay 链（dialer 在前）。
+    if let Some(dialer) = ctx
+        .dialers
+        .and_then(|d| d.get(name))
+        .filter(|d| d.as_str() != name)
+        .cloned()
+    {
+        if !dialer_visited.insert(name.to_string()) {
+            anyhow::bail!("dialer-proxy loop detected at {name}");
+        }
+        let front = resolve_inner(
+            &dialer,
+            proxies,
+            groups,
+            selected,
+            ctx,
+            visited,
+            dialer_visited,
+        );
+        dialer_visited.remove(name);
+        let front = front.map_err(|e| {
+            anyhow::anyhow!("dialer-proxy {dialer} for {name} failed: {e:#}")
+        })?;
+        return Ok(match front {
+            Resolved::Single(d) if matches!(d, Proxy::Direct { .. }) => {
+                Resolved::Single(proxy)
+            }
+            Resolved::Single(d) => Resolved::Relay(vec![d, proxy]),
+            Resolved::Relay(mut chain) => {
+                chain.retain(|p| !matches!(p, Proxy::Direct { .. }));
+                chain.push(proxy);
+                if chain.len() == 1 {
+                    Resolved::Single(chain.into_iter().next().expect("len checked"))
+                } else {
+                    Resolved::Relay(chain)
+                }
+            }
+        });
+    }
+    Ok(Resolved::Single(proxy))
 }
 
 fn resolve_group(
@@ -351,8 +503,17 @@ fn resolve_group(
     selected: &HashMap<String, String>,
     ctx: &PickContext<'_>,
     visited: &mut HashSet<String>,
+    dialer_visited: &mut HashSet<String>,
 ) -> anyhow::Result<Resolved> {
-    let members = group.members();
+    // 展开成员（use/filter/include-all）优先；无展开缓存时用组内显式 proxies。
+    let expanded_members;
+    let members: &[String] = match ctx.expanded.and_then(|e| e.get(name)) {
+        Some(m) => {
+            expanded_members = m.clone();
+            &expanded_members
+        }
+        None => group.members(),
+    };
     if members.is_empty() {
         anyhow::bail!("group {name} has no members");
     }
@@ -360,7 +521,7 @@ fn resolve_group(
         ProxyGroup::Relay { .. } => {
             let mut chain = Vec::with_capacity(members.len());
             for member in members {
-                match resolve_inner(member, proxies, groups, selected, ctx, visited)? {
+                match resolve_inner(member, proxies, groups, selected, ctx, visited, dialer_visited)? {
                     Resolved::Single(p) => chain.push(p),
                     // 嵌套 relay 组展开并入链。
                     Resolved::Relay(inner) => chain.extend(inner),
@@ -393,11 +554,11 @@ fn resolve_group(
                 .filter(|s| members.contains(s))
                 .cloned()
                 .unwrap_or_else(|| members[0].clone());
-            resolve_inner(&pick, proxies, groups, selected, ctx, visited)
+            resolve_inner(&pick, proxies, groups, selected, ctx, visited, dialer_visited)
         }
         ProxyGroup::UrlTest { .. } => {
             let pick = pick_fastest(members, ctx.health).unwrap_or_else(|| members[0].clone());
-            resolve_inner(&pick, proxies, groups, selected, ctx, visited)
+            resolve_inner(&pick, proxies, groups, selected, ctx, visited, dialer_visited)
         }
         ProxyGroup::Smart { .. } => {
             let pick = ctx
@@ -410,7 +571,7 @@ fn resolve_group(
                         .cloned()
                         .unwrap_or_else(|| members[0].clone())
                 });
-            resolve_inner(&pick, proxies, groups, selected, ctx, visited)
+            resolve_inner(&pick, proxies, groups, selected, ctx, visited, dialer_visited)
         }
         ProxyGroup::Fallback { .. } => {
             // 首个健康检查可用的成员；全部未知/不可用时取首成员尝试连接。
@@ -419,7 +580,7 @@ fn resolve_group(
                 .find(|m| ctx.health.map(|h| h.alive(m)).unwrap_or(false))
                 .cloned()
                 .unwrap_or_else(|| members[0].clone());
-            resolve_inner(&pick, proxies, groups, selected, ctx, visited)
+            resolve_inner(&pick, proxies, groups, selected, ctx, visited, dialer_visited)
         }
         ProxyGroup::LoadBalance { strategy, .. } => {
             // 有已知可用成员时只在可用成员间均衡，否则全部成员参与。
@@ -443,7 +604,7 @@ fn resolve_group(
                 ctx.host.to_ascii_lowercase().hash(&mut hasher);
                 (hasher.finish() % pool.len() as u64) as usize
             };
-            resolve_inner(pool[idx], proxies, groups, selected, ctx, visited)
+            resolve_inner(pool[idx], proxies, groups, selected, ctx, visited, dialer_visited)
         }
     }
 }
@@ -503,6 +664,8 @@ proxy-groups:
             host,
             health: Some(health),
             exclude: &[],
+            expanded: None,
+            dialers: None,
         };
         match resolve(group, proxies, groups, &HashMap::new(), &ctx).unwrap() {
             Resolved::Single(p) => p.name().to_string(),
@@ -554,6 +717,121 @@ proxy-groups:
         let (proxies, groups) = fixtures();
         let health = HealthStore::new();
         assert_eq!(pick_name("CHAIN", "x.com", &proxies, &groups, &health), "A->B");
+    }
+
+    #[test]
+    fn expand_use_filter_include_all() {
+        let cfg = crate::config::Config::from_str(
+            r#"
+proxies:
+  - { name: HK-1, type: ss, server: 1.1.1.1, port: 8388, cipher: aes-256-gcm, password: p }
+  - { name: US-1, type: vmess, server: 2.2.2.2, port: 443, uuid: 2d30816d-c036-4786-a4f4-165a03c47b6b }
+  - { name: dns-node, type: dns }
+proxy-groups:
+  - name: G
+    type: select
+    proxies: [DIRECT]
+    use: [sub]
+    filter: "HK|JP"
+    exclude-filter: "expired"
+    exclude-type: "dns|direct"
+  - { name: ALL, type: select, include-all: true, exclude-type: [dns] }
+"#,
+        )
+        .unwrap();
+        let mut proxies: HashMap<String, Proxy> = cfg
+            .proxies
+            .iter()
+            .map(|p| (p.name().to_string(), p.clone()))
+            .collect();
+        // provider 节点（模拟 sub 加载结果）。
+        for (name, kind) in [("HK-2", "ss"), ("JP-1", "ss"), ("HK-expired", "ss"), ("US-2", "ss")] {
+            proxies.insert(
+                name.to_string(),
+                Proxy::Unsupported { name: name.to_string(), kind: kind.to_string() },
+            );
+        }
+        let groups: HashMap<String, ProxyGroup> = cfg
+            .proxy_groups
+            .into_iter()
+            .map(|g| (g.name().to_string(), g))
+            .collect();
+        let ordered: Vec<String> = vec![
+            "HK-1".into(), "US-1".into(), "dns-node".into(),
+            "HK-2".into(), "JP-1".into(), "HK-expired".into(), "US-2".into(),
+        ];
+        let base: HashSet<String> = ["HK-1", "US-1", "dns-node"].iter().map(|s| s.to_string()).collect();
+        let provider_nodes: HashMap<String, Vec<String>> = [(
+            "sub".to_string(),
+            vec!["HK-2".into(), "JP-1".into(), "HK-expired".into(), "US-2".into()],
+        )]
+        .into_iter()
+        .collect();
+        let provider_order = vec!["sub".to_string()];
+        let inputs = ExpandInputs {
+            ordered_names: &ordered,
+            proxies: &proxies,
+            provider_nodes: &provider_nodes,
+            provider_order: &provider_order,
+            base_names: &base,
+        };
+        // 显式 DIRECT 保留；use 节点经 filter/exclude-filter 筛选。
+        assert_eq!(
+            expand_members(&groups["G"], &inputs),
+            vec!["DIRECT", "HK-2", "JP-1"]
+        );
+        // include-all：配置节点 + provider 节点，exclude-type 排除 dns。
+        assert_eq!(
+            expand_members(&groups["ALL"], &inputs),
+            vec!["HK-1", "US-1", "HK-2", "JP-1", "HK-expired", "US-2"]
+        );
+    }
+
+    #[test]
+    fn dialer_proxy_forms_relay_chain() {
+        let (proxies, groups) = fixtures();
+        let health = HealthStore::new();
+        // B 的 dialer 是节点 A；C 的 dialer 是组 FB（首个健康成员 B，B 又带 dialer A）。
+        health.record("A", 0);
+        health.record("B", 100);
+        let dialers: HashMap<String, String> = [
+            ("B".to_string(), "A".to_string()),
+            ("C".to_string(), "FB".to_string()),
+        ]
+        .into_iter()
+        .collect();
+        let ctx = PickContext {
+            host: "x.com",
+            health: Some(&health),
+            exclude: &[],
+            expanded: None,
+            dialers: Some(&dialers),
+        };
+        let names = |r: Resolved| match r {
+            Resolved::Single(p) => p.name().to_string(),
+            Resolved::Relay(chain) => chain
+                .iter()
+                .map(|p| p.name().to_string())
+                .collect::<Vec<_>>()
+                .join("->"),
+        };
+        assert_eq!(
+            names(resolve("B", &proxies, &groups, &HashMap::new(), &ctx).unwrap()),
+            "A->B"
+        );
+        assert_eq!(
+            names(resolve("C", &proxies, &groups, &HashMap::new(), &ctx).unwrap()),
+            "A->B->C"
+        );
+        // dialer 环报错而不是死循环。
+        let loop_dialers: HashMap<String, String> = [
+            ("A".to_string(), "B".to_string()),
+            ("B".to_string(), "A".to_string()),
+        ]
+        .into_iter()
+        .collect();
+        let ctx = PickContext { dialers: Some(&loop_dialers), ..ctx };
+        assert!(resolve("A", &proxies, &groups, &HashMap::new(), &ctx).is_err());
     }
 }
 

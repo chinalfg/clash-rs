@@ -21,6 +21,24 @@ pub struct RouteContext<'a> {
     pub in_port: Option<u16>,
     /// 发起连接的进程名/路径（PROCESS-NAME/PATH 使用；拿不到时为 None，不命中）。
     pub process: Option<&'a str>,
+    /// 网络类型（NETWORK 规则使用）："tcp" / "udp"，默认 "tcp"。
+    pub network: &'static str,
+    /// 源端口（SRC-PORT 规则使用；拿不到时为 None，不命中）。
+    pub src_port: Option<u16>,
+}
+
+impl Default for RouteContext<'_> {
+    fn default() -> Self {
+        Self {
+            host: "",
+            port: 0,
+            src_ip: None,
+            in_port: None,
+            process: None,
+            network: "tcp",
+            src_port: None,
+        }
+    }
 }
 
 impl<'a> RouteContext<'a> {
@@ -28,10 +46,20 @@ impl<'a> RouteContext<'a> {
         Self {
             host,
             port,
-            src_ip: None,
-            in_port: None,
-            process: None,
+            ..Default::default()
         }
+    }
+
+    /// 设置网络类型（"tcp" / "udp"，匹配时大小写不敏感）。
+    pub fn with_network(mut self, network: &'static str) -> Self {
+        self.network = network;
+        self
+    }
+
+    /// 设置源端口（SRC-PORT 规则使用）。
+    pub fn with_src_port(mut self, src_port: Option<u16>) -> Self {
+        self.src_port = src_port;
+        self
     }
 }
 
@@ -55,9 +83,13 @@ pub fn rule_kind_str(kind: RuleKind) -> &'static str {
         RuleKind::GeoSite => "GeoSite",
         RuleKind::DstPort => "DstPort",
         RuleKind::InPort => "InPort",
+        RuleKind::SrcPort => "SrcPort",
         RuleKind::SrcIpCidr => "SrcIPCIDR",
+        RuleKind::Network => "Network",
         RuleKind::ProcessName => "ProcessName",
         RuleKind::ProcessPath => "ProcessPath",
+        RuleKind::ProcessNameRegex => "ProcessNameRegex",
+        RuleKind::ProcessPathRegex => "ProcessPathRegex",
         RuleKind::And => "AND",
         RuleKind::Or => "OR",
         RuleKind::Not => "NOT",
@@ -115,6 +147,10 @@ impl Router {
         let host_lower = ctx.host.to_ascii_lowercase();
         for rule in &self.rules {
             if rule_matches(rule, &host_lower, ctx, &self.providers).await {
+                // PASS 语义（mihomo）：命中但跳过，继续匹配后续规则。
+                if rule.target.eq_ignore_ascii_case("PASS") {
+                    continue;
+                }
                 return RuleHit {
                     kind: rule_kind_str(rule.kind),
                     payload: rule.payload.clone(),
@@ -125,7 +161,12 @@ impl Router {
         RuleHit {
             kind: "Match",
             payload: String::new(),
-            target: self.default_target.clone(),
+            // MATCH,PASS 兜底时 PASS 不是出站目标，回退 DIRECT。
+            target: if self.default_target.eq_ignore_ascii_case("PASS") {
+                "DIRECT".to_string()
+            } else {
+                self.default_target.clone()
+            },
         }
     }
 }
@@ -185,8 +226,10 @@ async fn rule_matches_inner(
             }
         },
         RuleKind::GeoSite => geosite::matches(&rule.payload, host),
-        RuleKind::DstPort => rule.port == Some(ctx.port),
-        RuleKind::InPort => rule.port.is_some() && rule.port == ctx.in_port,
+        RuleKind::DstPort => rule.port_matches(ctx.port),
+        RuleKind::InPort => ctx.in_port.is_some_and(|p| rule.port_matches(p)),
+        RuleKind::SrcPort => ctx.src_port.is_some_and(|p| rule.port_matches(p)),
+        RuleKind::Network => rule.payload.trim().eq_ignore_ascii_case(ctx.network),
         RuleKind::ProcessName => match ctx.process {
             Some(proc) => {
                 let base = proc.rsplit(['/', '\\']).next().unwrap_or(proc);
@@ -196,6 +239,21 @@ async fn rule_matches_inner(
         },
         RuleKind::ProcessPath => match ctx.process {
             Some(proc) => proc.eq_ignore_ascii_case(&rule.payload),
+            None => false,
+        },
+        RuleKind::ProcessNameRegex => match ctx.process {
+            Some(proc) => {
+                let base = proc.rsplit(['/', '\\']).next().unwrap_or(proc);
+                Regex::new(&rule.payload)
+                    .map(|re| re.is_match(base))
+                    .unwrap_or(false)
+            }
+            None => false,
+        },
+        RuleKind::ProcessPathRegex => match ctx.process {
+            Some(proc) => Regex::new(&rule.payload)
+                .map(|re| re.is_match(proc))
+                .unwrap_or(false),
             None => false,
         },
         RuleKind::And => {
@@ -267,5 +325,138 @@ mod tests {
         assert_eq!(router.route(&ctx).await, "PROXY");
         ctx.in_port = Some(1080);
         assert_eq!(router.route(&ctx).await, "DIRECT");
+    }
+
+    #[tokio::test]
+    async fn network_rule_tcp_udp() {
+        let router = Router::new(vec![
+            "NETWORK,UDP,PROXY".parse().unwrap(),
+            "NETWORK,tcp,DIRECT".parse().unwrap(),
+            "MATCH,REJECT".parse().unwrap(),
+        ]);
+        // 默认 tcp。
+        let ctx = RouteContext::new("example.com", 443);
+        assert_eq!(ctx.network, "tcp");
+        assert_eq!(router.route(&ctx).await, "DIRECT");
+        let ctx = RouteContext::new("example.com", 443).with_network("udp");
+        assert_eq!(router.route(&ctx).await, "PROXY");
+        // ctx.network 大小写不敏感。
+        let ctx = RouteContext::new("example.com", 443).with_network("UDP");
+        assert_eq!(router.route(&ctx).await, "PROXY");
+    }
+
+    #[tokio::test]
+    async fn and_network_multi_dst_port() {
+        let rule: Rule = "AND,((NETWORK,UDP),(DST-PORT,443/3478)),PROXY"
+            .parse()
+            .unwrap();
+        assert_eq!(rule.sub_rules.len(), 2);
+        assert_eq!(rule.sub_rules[1].ports, vec![(443, 443), (3478, 3478)]);
+        let router = Router::new(vec![rule, "MATCH,DIRECT".parse().unwrap()]);
+
+        let ctx = RouteContext::new("example.com", 3478).with_network("udp");
+        assert_eq!(router.route(&ctx).await, "PROXY");
+        let ctx = RouteContext::new("example.com", 443).with_network("udp");
+        assert_eq!(router.route(&ctx).await, "PROXY");
+        // UDP 但端口不在列表。
+        let ctx = RouteContext::new("example.com", 53).with_network("udp");
+        assert_eq!(router.route(&ctx).await, "DIRECT");
+        // 端口命中但 TCP。
+        let ctx = RouteContext::new("example.com", 443);
+        assert_eq!(router.route(&ctx).await, "DIRECT");
+    }
+
+    #[tokio::test]
+    async fn pass_skips_to_next_rule() {
+        let router = Router::new(vec![
+            "DOMAIN,pass.example.com,PASS".parse().unwrap(),
+            "DOMAIN-SUFFIX,example.com,PROXY".parse().unwrap(),
+            "MATCH,DIRECT".parse().unwrap(),
+        ]);
+        let ctx = RouteContext::new("pass.example.com", 443);
+        assert_eq!(router.route(&ctx).await, "PROXY");
+        let ctx = RouteContext::new("www.example.com", 443);
+        assert_eq!(router.route(&ctx).await, "PROXY");
+
+        // PASS 后只剩 MATCH：落到 MATCH；target 小写 pass 同样跳过。
+        let router = Router::new(vec![
+            "DOMAIN-SUFFIX,example.com,pass".parse().unwrap(),
+            "MATCH,DIRECT".parse().unwrap(),
+        ]);
+        let ctx = RouteContext::new("www.example.com", 443);
+        assert_eq!(router.route(&ctx).await, "DIRECT");
+    }
+
+    #[tokio::test]
+    async fn process_name_regex_rule() {
+        let router = Router::new(vec![
+            r"PROCESS-NAME-REGEX,^chrome.*\.exe$,PROXY".parse().unwrap(),
+            r"PROCESS-PATH-REGEX,^/opt/.*$,PROXY2".parse().unwrap(),
+            "MATCH,DIRECT".parse().unwrap(),
+        ]);
+        // 无进程信息不命中。
+        let ctx = RouteContext::new("example.com", 443);
+        assert_eq!(router.route(&ctx).await, "DIRECT");
+        // basename 命中。
+        let mut ctx = RouteContext::new("example.com", 443);
+        ctx.process = Some("/usr/bin/chrome.exe");
+        assert_eq!(router.route(&ctx).await, "PROXY");
+        // basename 不命中、路径正则命中。
+        let mut ctx = RouteContext::new("example.com", 443);
+        ctx.process = Some("/opt/firefox/firefox");
+        assert_eq!(router.route(&ctx).await, "PROXY2");
+        // 都不命中。
+        let mut ctx = RouteContext::new("example.com", 443);
+        ctx.process = Some("/usr/bin/firefox");
+        assert_eq!(router.route(&ctx).await, "DIRECT");
+    }
+
+    #[tokio::test]
+    async fn dst_port_ranges_and_mixed() {
+        let rule: Rule = "DST-PORT,443/8000-9000,PROXY".parse().unwrap();
+        assert_eq!(rule.ports, vec![(443, 443), (8000, 9000)]);
+        assert_eq!(rule.port, None);
+        let single: Rule = "DST-PORT,443,PROXY".parse().unwrap();
+        assert_eq!(single.ports, vec![(443, 443)]);
+        assert_eq!(single.port, Some(443));
+
+        let router = Router::new(vec![rule, "MATCH,DIRECT".parse().unwrap()]);
+        for (port, want) in [
+            (443, "PROXY"),
+            (8000, "PROXY"),
+            (8500, "PROXY"),
+            (9000, "PROXY"),
+            (7999, "DIRECT"),
+            (9001, "DIRECT"),
+            (80, "DIRECT"),
+        ] {
+            let ctx = RouteContext::new("example.com", port);
+            assert_eq!(router.route(&ctx).await, want, "port {port}");
+        }
+    }
+
+    #[tokio::test]
+    async fn src_in_port_multi_and_reject_drop() {
+        let router = Router::new(vec![
+            "SRC-PORT,1000-2000/53,PROXY".parse().unwrap(),
+            "IN-PORT,7890/7891,PROXY2".parse().unwrap(),
+            "DOMAIN,drop.example.com,REJECT-DROP".parse().unwrap(),
+            "MATCH,DIRECT".parse().unwrap(),
+        ]);
+        let ctx = RouteContext::new("example.com", 443).with_src_port(Some(1500));
+        assert_eq!(router.route(&ctx).await, "PROXY");
+        let ctx = RouteContext::new("example.com", 443).with_src_port(Some(53));
+        assert_eq!(router.route(&ctx).await, "PROXY");
+        // src_port 为 None 不命中 SRC-PORT。
+        let ctx = RouteContext::new("example.com", 443);
+        assert_eq!(router.route(&ctx).await, "DIRECT");
+
+        let mut ctx = RouteContext::new("example.com", 443);
+        ctx.in_port = Some(7891);
+        assert_eq!(router.route(&ctx).await, "PROXY2");
+
+        // REJECT-DROP 原样返回，core 侧处理。
+        let ctx = RouteContext::new("drop.example.com", 443);
+        assert_eq!(router.route(&ctx).await, "REJECT-DROP");
     }
 }

@@ -13,6 +13,7 @@ pub mod inbound;
 pub mod logs;
 pub mod net;
 pub mod outbound;
+pub mod provider;
 pub mod proxy;
 pub mod router;
 pub mod sniffer;

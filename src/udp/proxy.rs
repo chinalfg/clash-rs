@@ -346,6 +346,12 @@ pub async fn spawn_proxy_session(
                 }
             });
         }
+        Proxy::Cns { .. } => {
+            let node = crate::outbound::cns::node_from_proxy(&proxy)
+                .ok_or_else(|| anyhow::anyhow!("cns node invalid"))?;
+            return crate::outbound::cns::spawn_udp_session(node, target, sink, wrap_response)
+                .await;
+        }
         _ => anyhow::bail!("udp over this proxy is not implemented yet"),
     }
     Ok(tx)

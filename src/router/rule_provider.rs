@@ -26,6 +26,28 @@ pub enum RuleSetData {
 }
 
 impl RuleSetData {
+    /// 同步域名匹配（DNS fake-ip-filter / nameserver-policy 的 `rule-set:` 引用用）。
+    /// domain behavior（mrs/text/yaml）与 classical 的域名类规则可查；
+    /// ipcidr 类不适用，返回 false（不做 DNS 解析）。
+    pub fn matches_domain(&self, domain: &str) -> bool {
+        let host_lower = domain.trim_end_matches('.').to_ascii_lowercase();
+        match self {
+            RuleSetData::Domain(ds) => ds.has(&host_lower),
+            RuleSetData::IpCidr(_) => false,
+            RuleSetData::Classical(rules) => rules.iter().any(|r| match r.kind {
+                RuleKind::Domain => host_lower == r.payload.to_ascii_lowercase(),
+                RuleKind::DomainSuffix => {
+                    let p = r.payload.to_ascii_lowercase();
+                    host_lower == p || host_lower.ends_with(&format!(".{p}"))
+                }
+                RuleKind::DomainKeyword => {
+                    host_lower.contains(&r.payload.to_ascii_lowercase())
+                }
+                _ => false,
+            }),
+        }
+    }
+
     pub async fn matches(&self, ctx: &RouteContext<'_>, host_lower: &str) -> bool {
         match self {
             RuleSetData::Domain(ds) => ds.has(host_lower),
@@ -60,7 +82,12 @@ impl RuleSetData {
                             }
                         }
                         RuleKind::DstPort => {
-                            if r.port == Some(ctx.port) {
+                            if r.port_matches(ctx.port) {
+                                return true;
+                            }
+                        }
+                        RuleKind::Network => {
+                            if r.payload.eq_ignore_ascii_case(ctx.network) {
                                 return true;
                             }
                         }
@@ -501,13 +528,42 @@ impl RuleProviderStore {
             None => false,
         }
     }
+
+    /// 同步域名匹配（DNS 侧 `rule-set:名字` 引用用）；provider 不存在或为 ipcidr 类返回 false。
+    pub fn matches_domain(&self, provider: &str, domain: &str) -> bool {
+        self.sets
+            .read()
+            .unwrap()
+            .get(provider)
+            .map(|set| set.matches_domain(domain))
+            .unwrap_or(false)
+    }
 }
 
+/// 经代理下载 rule-provider 的回调：参数 (url, proxy 字段的组/节点名)，返回响应字节。
+/// 由整合方注入（内部经 Core 选节点发 HTTP GET）；返回 None 表示下载失败，保留旧数据。
+pub type ProviderFetcher = Arc<dyn Fn(&str, &str) -> Option<Vec<u8>> + Send + Sync>;
+
 /// 加载所有 rule-providers：优先本地缓存，缺失时后台下载远程规则集。
+/// 等价于 `load_providers_with_fetcher(.., None)`（proxy 字段忽略、直连下载）。
 pub fn load_providers(
     configs: &HashMap<String, crate::config::RuleProviderConfig>,
     store: &Arc<RuleProviderStore>,
     home_dir: &std::path::Path,
+) {
+    load_providers_with_fetcher(configs, store, home_dir, None);
+}
+
+/// 同 `load_providers`，另支持：
+/// - `interval`（秒）：后台线程周期重下（http）/ 重读（file）并更新 store，
+///   下载或解析失败保留旧数据；
+/// - `proxy` 字段：经 `fetcher` 回调下载（整合方注入）；无 fetcher 时忽略并 warn、直连下载；
+/// - http provider 有 `path` 时先读缓存文件立即可用，下载成功（且解析通过）后写回缓存。
+pub fn load_providers_with_fetcher(
+    configs: &HashMap<String, crate::config::RuleProviderConfig>,
+    store: &Arc<RuleProviderStore>,
+    home_dir: &std::path::Path,
+    fetcher: Option<ProviderFetcher>,
 ) {
     for (name, cfg) in configs {
         if cfg.kind.eq_ignore_ascii_case("inline") {
@@ -518,59 +574,145 @@ pub fn load_providers(
             continue;
         }
         let path = cfg.path.as_deref().map(|p| home_dir.join(p));
+        // 先读缓存（http 的 path 缓存 / file 的源文件），立即可用。
+        let mut loaded = false;
         if let Some(p) = &path {
             if let Ok(bytes) = std::fs::read(p) {
                 match parse_provider_bytes(&bytes, &cfg.format, &cfg.behavior) {
                     Ok(data) => {
                         store.insert(name, data);
+                        loaded = true;
                         tracing::debug!("rule-provider {name} loaded from {}", p.display());
-                        continue;
                     }
                     Err(e) => tracing::warn!("rule-provider {name} parse failed: {e:#}"),
                 }
             }
         }
-        if let Some(url) = cfg.url.clone() {
-            let (name, cfg, store, path) = (name.clone(), cfg.clone(), store.clone(), path.clone());
+        let interval = cfg.interval.filter(|&i| i > 0);
+        let is_http = cfg.url.is_some() && !cfg.kind.eq_ignore_ascii_case("file");
+        if is_http {
+            // 缓存已命中且未设 interval：不下载（保持旧行为）；否则后台下载/周期刷新。
+            if loaded && interval.is_none() {
+                continue;
+            }
+            let (name, cfg, store, path, fetcher) = (
+                name.clone(),
+                cfg.clone(),
+                store.clone(),
+                path.clone(),
+                fetcher.clone(),
+            );
             std::thread::spawn(move || {
-                let client = match reqwest::blocking::Client::builder()
-                    .timeout(std::time::Duration::from_secs(30))
-                    .build()
-                {
-                    Ok(c) => c,
-                    Err(e) => {
-                        tracing::warn!("rule-provider {name} http client: {e:#}");
-                        return;
+                let mut first = true;
+                loop {
+                    // 首轮：缓存未命中立即下载；缓存已命中则等一个 interval 再刷新。
+                    if first && loaded {
+                        // fallthrough to sleep
+                    } else {
+                        refresh_http_provider(&name, &cfg, &store, path.as_deref(), fetcher.as_ref());
                     }
-                };
-                let resp = match client.get(&url).send().and_then(|r| r.error_for_status()) {
-                    Ok(r) => r,
-                    Err(e) => {
-                        tracing::warn!("rule-provider {name} download failed: {e:#}");
-                        return;
+                    first = false;
+                    match interval {
+                        Some(secs) => std::thread::sleep(std::time::Duration::from_secs(secs)),
+                        None => break,
                     }
-                };
-                let bytes = match resp.bytes() {
-                    Ok(b) => b.to_vec(),
-                    Err(e) => {
-                        tracing::warn!("rule-provider {name} read failed: {e:#}");
-                        return;
-                    }
-                };
-                if let Some(p) = &path {
-                    if let Some(parent) = p.parent() {
-                        let _ = std::fs::create_dir_all(parent);
-                    }
-                    let _ = std::fs::write(p, &bytes);
-                }
-                match parse_provider_bytes(&bytes, &cfg.format, &cfg.behavior) {
-                    Ok(data) => {
-                        tracing::info!("rule-provider {name} downloaded ({} bytes)", bytes.len());
-                        store.insert(&name, data);
-                    }
-                    Err(e) => tracing::warn!("rule-provider {name} parse failed: {e:#}"),
                 }
             });
+        } else if let (Some(secs), Some(p)) = (interval, path.clone()) {
+            // file 类型 + interval：周期重读文件，失败保留旧数据。
+            let (name, cfg, store) = (name.clone(), cfg.clone(), store.clone());
+            std::thread::spawn(move || loop {
+                std::thread::sleep(std::time::Duration::from_secs(secs));
+                match std::fs::read(&p) {
+                    Ok(bytes) => match parse_provider_bytes(&bytes, &cfg.format, &cfg.behavior) {
+                        Ok(data) => {
+                            tracing::debug!("rule-provider {name} reloaded from {}", p.display());
+                            store.insert(&name, data);
+                        }
+                        Err(e) => {
+                            tracing::warn!("rule-provider {name} reload parse failed: {e:#}")
+                        }
+                    },
+                    Err(e) => tracing::warn!("rule-provider {name} reload read failed: {e}"),
+                }
+            });
+        }
+    }
+}
+
+/// 下载一次 http provider 并更新 store；任何失败都保留旧数据。
+fn refresh_http_provider(
+    name: &str,
+    cfg: &crate::config::RuleProviderConfig,
+    store: &Arc<RuleProviderStore>,
+    path: Option<&std::path::Path>,
+    fetcher: Option<&ProviderFetcher>,
+) {
+    let Some(url) = cfg.url.as_deref() else {
+        return;
+    };
+    let bytes = match cfg.proxy.as_deref().filter(|p| !p.is_empty()) {
+        Some(proxy) => match fetcher {
+            Some(f) => match f(url, proxy) {
+                Some(b) => b,
+                None => {
+                    tracing::warn!("rule-provider {name} download via proxy {proxy} failed");
+                    return;
+                }
+            },
+            None => {
+                tracing::warn!(
+                    "rule-provider {name} proxy={proxy} set but no fetcher injected; downloading directly"
+                );
+                match download_direct(url) {
+                    Some(b) => b,
+                    None => return,
+                }
+            }
+        },
+        None => match download_direct(url) {
+            Some(b) => b,
+            None => return,
+        },
+    };
+    match parse_provider_bytes(&bytes, &cfg.format, &cfg.behavior) {
+        Ok(data) => {
+            if let Some(p) = path {
+                if let Some(parent) = p.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let _ = std::fs::write(p, &bytes);
+            }
+            tracing::info!("rule-provider {name} downloaded ({} bytes)", bytes.len());
+            store.insert(name, data);
+        }
+        Err(e) => tracing::warn!("rule-provider {name} parse failed: {e:#}"),
+    }
+}
+
+fn download_direct(url: &str) -> Option<Vec<u8>> {
+    let client = match reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::warn!("rule-provider http client: {e:#}");
+            return None;
+        }
+    };
+    let resp = match client.get(url).send().and_then(|r| r.error_for_status()) {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!("rule-provider download failed: {e:#}");
+            return None;
+        }
+    };
+    match resp.bytes() {
+        Ok(b) => Some(b.to_vec()),
+        Err(e) => {
+            tracing::warn!("rule-provider read failed: {e:#}");
+            None
         }
     }
 }
@@ -613,6 +755,7 @@ mod tests {
             src_ip: None,
             in_port: None,
             process: None,
+            ..Default::default()
         };
         let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
         assert!(rt.block_on(data.matches(&ctx, "1.0.1.8")));
@@ -622,6 +765,7 @@ mod tests {
             src_ip: None,
             in_port: None,
             process: None,
+            ..Default::default()
         };
         assert!(!rt.block_on(data.matches(&ctx2, "1.0.2.8")));
     }
@@ -637,12 +781,150 @@ mod tests {
                 src_ip: None,
                 in_port: None,
                 process: None,
+                ..Default::default()
             },
             "www.google.com"
         )));
         let yaml = b"payload:\n  - 10.0.0.0/8\n";
         let data = parse_text_ruleset(yaml, "ipcidr", "yaml").unwrap();
         assert!(matches!(data, RuleSetData::IpCidr(ref r) if r.len() == 1));
+    }
+
+    #[test]
+    fn matches_domain_sync() {
+        let store = RuleProviderStore::new();
+        store.insert(
+            "cn",
+            parse_text_ruleset(b"+.example.cn\nads.example.com\n", "domain", "text").unwrap(),
+        );
+        store.insert(
+            "ips",
+            parse_text_ruleset(b"10.0.0.0/8\n", "ipcidr", "text").unwrap(),
+        );
+        store.insert(
+            "cls",
+            parse_text_ruleset(
+                b"DOMAIN-SUFFIX,google.com\nDOMAIN-KEYWORD,tube\nIP-CIDR,10.0.0.0/8\n",
+                "classical",
+                "text",
+            )
+            .unwrap(),
+        );
+        assert!(store.matches_domain("cn", "www.example.cn"));
+        assert!(store.matches_domain("cn", "example.cn"));
+        assert!(store.matches_domain("cn", "x.ads.example.com"));
+        assert!(!store.matches_domain("cn", "example.com"));
+        // ipcidr 类不适用域名匹配；不存在的 provider 返回 false。
+        assert!(!store.matches_domain("ips", "www.example.cn"));
+        assert!(!store.matches_domain("nope", "www.example.cn"));
+        assert!(store.matches_domain("cls", "www.google.com"));
+        assert!(store.matches_domain("cls", "m.youtube.com"));
+        assert!(!store.matches_domain("cls", "example.org"));
+    }
+
+    #[test]
+    fn fetcher_download_writes_cache_and_failure_keeps_old() {
+        let dir = std::env::temp_dir().join(format!("dance-rp-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut configs = HashMap::new();
+        configs.insert(
+            "cn".to_string(),
+            crate::config::RuleProviderConfig {
+                kind: "http".to_string(),
+                behavior: "domain".to_string(),
+                format: "text".to_string(),
+                url: Some("https://example.invalid/cn.txt".to_string()),
+                path: Some("cn.txt".to_string()),
+                interval: None,
+                proxy: Some("PROXY".to_string()),
+                payload: Vec::new(),
+            },
+        );
+        // fetcher 收到 (url, proxy 名) 并返回规则字节。
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen2 = seen.clone();
+        let fetcher: ProviderFetcher = Arc::new(move |url, proxy| {
+            seen2.lock().unwrap().push((url.to_string(), proxy.to_string()));
+            Some(b"example.cn\n".to_vec())
+        });
+        let store = Arc::new(RuleProviderStore::new());
+        load_providers_with_fetcher(&configs, &store, &dir, Some(fetcher));
+        // 后台线程下载，轮询等待生效。
+        for _ in 0..100 {
+            if store.matches_domain("cn", "www.example.cn") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(store.matches_domain("cn", "www.example.cn"));
+        assert_eq!(
+            seen.lock().unwrap().as_slice(),
+            [("https://example.invalid/cn.txt".to_string(), "PROXY".to_string())]
+        );
+        // 下载成功写回 path 缓存。
+        assert_eq!(std::fs::read(dir.join("cn.txt")).unwrap(), b"example.cn\n");
+
+        // 再次加载：缓存先读立即可用；fetcher 失败（interval 触发刷新）保留旧数据。
+        let mut configs2 = configs.clone();
+        configs2.get_mut("cn").unwrap().interval = Some(1);
+        let failing: ProviderFetcher = Arc::new(|_, _| None);
+        let store2 = Arc::new(RuleProviderStore::new());
+        load_providers_with_fetcher(&configs2, &store2, &dir, Some(failing));
+        assert!(store2.matches_domain("cn", "www.example.cn"), "cache loaded first");
+        std::thread::sleep(std::time::Duration::from_millis(1200));
+        assert!(store2.matches_domain("cn", "www.example.cn"), "failure keeps old data");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn interval_refresh_updates_store() {
+        let dir = std::env::temp_dir().join(format!("dance-rp-interval-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut configs = HashMap::new();
+        configs.insert(
+            "p".to_string(),
+            crate::config::RuleProviderConfig {
+                kind: "http".to_string(),
+                behavior: "domain".to_string(),
+                format: "text".to_string(),
+                url: Some("https://example.invalid/p.txt".to_string()),
+                path: None,
+                interval: Some(1),
+                proxy: Some("PROXY".to_string()),
+                payload: Vec::new(),
+            },
+        );
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls2 = calls.clone();
+        let fetcher: ProviderFetcher = Arc::new(move |_, _| {
+            let n = calls2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Some(if n == 0 {
+                b"one.example\n".to_vec()
+            } else {
+                b"two.example\n".to_vec()
+            })
+        });
+        let store = Arc::new(RuleProviderStore::new());
+        load_providers_with_fetcher(&configs, &store, &dir, Some(fetcher));
+        for _ in 0..100 {
+            if store.matches_domain("p", "one.example") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(store.matches_domain("p", "one.example"));
+        // interval=1s 后刷新为新数据。
+        for _ in 0..150 {
+            if store.matches_domain("p", "two.example") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(store.matches_domain("p", "two.example"));
+        assert!(!store.matches_domain("p", "one.example"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

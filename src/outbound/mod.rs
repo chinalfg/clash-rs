@@ -1,5 +1,6 @@
 //! 出站协议模块：负责按选中的节点连接到目标，返回可转发的字节流。
 
+pub mod cns;
 pub mod crypto;
 pub mod direct;
 pub mod hysteria2;
@@ -481,6 +482,11 @@ pub async fn connect_outbound_via(
         Proxy::Shadowsocks { .. } | Proxy::Vmess { .. } => {
             connect_encrypted_via(proxy, target, via).await
         }
+        Proxy::Cns { .. } => {
+            let node = cns::node_from_proxy(proxy).expect("cns node");
+            let stream = cns::handshake(via, &node, target, false).await?;
+            Ok(OutboundConn::Plain(ProxyStream::Boxed(Box::new(stream))))
+        }
         Proxy::Hysteria2 { name, .. } | Proxy::Tuic { name, .. } | Proxy::Wireguard { name, .. } => {
             anyhow::bail!(
                 "relay: {name} is UDP/QUIC based and cannot be chained over a TCP stream (use it as the first hop)"
@@ -866,6 +872,11 @@ pub async fn connect_outbound(proxy: &Proxy, target: &Target) -> anyhow::Result<
             Ok(OutboundConn::Wireguard(
                 wireguard::connect(&node, target).await?,
             ))
+        }
+        Proxy::Cns { .. } => {
+            let node = cns::node_from_proxy(proxy).expect("cns node");
+            let stream = cns::connect(&node, target).await?;
+            Ok(OutboundConn::Plain(ProxyStream::Boxed(Box::new(stream))))
         }
         Proxy::Unsupported { name, kind } => {
             anyhow::bail!("unsupported proxy protocol: {name} ({kind})")

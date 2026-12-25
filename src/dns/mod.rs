@@ -2,14 +2,16 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use tokio::net::UdpSocket;
 
 use crate::net::bind_udp_for;
+use crate::router::rule_provider::RuleProviderStore;
 
 /// DNS 配置（`dns:` 段）。
 #[derive(Debug, Clone, Deserialize)]
@@ -43,6 +45,27 @@ pub struct DnsConfig {
     /// DNS 查询本身按路由规则选出站（直连或经代理组转发到上游）。
     #[serde(alias = "respect-rules", default)]
     pub respect_rules: bool,
+    /// 是否启用 IPv6 解析（默认 true 保持旧行为）；显式 false 时 AAAA 返回空应答，
+    /// 且不分配 IPv6 fake-ip。
+    pub ipv6: bool,
+    /// 解析代理节点域名用的上游；条目可带 `#组名` 后缀表示经该组查询，
+    /// 如 `https://doh.pub/dns-query#PROXY`、`223.5.5.5#DIRECT`。
+    #[serde(alias = "proxy-server-nameserver", default)]
+    pub proxy_server_nameserver: Vec<String>,
+    /// respect-rules 下规则判 DIRECT 的查询优先用的上游。
+    #[serde(alias = "direct-nameserver", default)]
+    pub direct_nameserver: Vec<String>,
+    /// 解析 DoH/DoT 上游主机名用的上游（应为纯 IP 的 UDP 服务器）。
+    #[serde(alias = "default-nameserver", default)]
+    pub default_nameserver: Vec<String>,
+    /// 是否使用顶层 `hosts:` 映射（默认 true，同 mihomo）；映射本身经
+    /// `DnsState::set_hosts` 注入。
+    #[serde(alias = "use-hosts")]
+    pub use_hosts: bool,
+    /// fake-ip 映射落盘（profile.store-fake-ip 由整合方注入到此或调
+    /// `DnsState::set_store_fake_ip`）。
+    #[serde(alias = "store-fake-ip", default)]
+    pub store_fake_ip: bool,
 }
 
 /// nameserver-policy 的值：单个上游或上游列表。
@@ -63,13 +86,23 @@ impl PolicyServers {
 }
 
 impl DnsConfig {
-    /// 按 nameserver-policy 为域名选上游（最长后缀匹配）；无命中返回 None。
-    pub fn policy_servers(&self, domain: &str) -> Option<Vec<String>> {
+    /// 按 nameserver-policy 为域名选上游；无命中返回 None。
+    /// 优先级：域名后缀键最长匹配优先；无后缀命中时再查 `rule-set:名字` 键
+    /// （需经 `DnsState::set_rule_providers` 注入 store，多个命中按键名排序取第一个，
+    /// 保证确定性）。
+    pub fn policy_servers(
+        &self,
+        domain: &str,
+        store: Option<&RuleProviderStore>,
+    ) -> Option<Vec<String>> {
         let d = domain.trim_end_matches('.').to_ascii_lowercase();
         let mut best: Option<(usize, Vec<String>)> = None;
         for (pattern, servers) in &self.nameserver_policy {
-            let pat = pattern
-                .trim()
+            let pat = pattern.trim();
+            if pat.to_ascii_lowercase().starts_with("rule-set:") {
+                continue;
+            }
+            let pat = pat
                 .trim_start_matches("+.")
                 .trim_start_matches('.')
                 .to_ascii_lowercase();
@@ -82,7 +115,23 @@ impl DnsConfig {
                 }
             }
         }
-        best.map(|(_, servers)| servers)
+        if let Some((_, servers)) = best {
+            return Some(servers);
+        }
+        let store = store?;
+        let mut rule_set_keys: Vec<(&String, &PolicyServers)> = self
+            .nameserver_policy
+            .iter()
+            .filter(|(k, _)| k.trim().to_ascii_lowercase().starts_with("rule-set:"))
+            .collect();
+        rule_set_keys.sort_by(|a, b| a.0.cmp(b.0));
+        for (pattern, servers) in rule_set_keys {
+            let name = pattern.trim()[ "rule-set:".len()..].trim();
+            if !name.is_empty() && store.matches_domain(name, &d) {
+                return Some(servers.list());
+            }
+        }
+        None
     }
 }
 
@@ -100,6 +149,12 @@ impl Default for DnsConfig {
             fake_ip_filter: Vec::new(),
             nameserver_policy: HashMap::new(),
             respect_rules: false,
+            ipv6: true,
+            proxy_server_nameserver: Vec::new(),
+            direct_nameserver: Vec::new(),
+            default_nameserver: Vec::new(),
+            use_hosts: true,
+            store_fake_ip: false,
         }
     }
 }
@@ -118,13 +173,22 @@ pub struct DnsState {
     v6_domain_to_ip: Mutex<HashMap<String, Ipv6Addr>>,
     /// respect-rules 时回查路由的 Core 弱引用（避免循环引用）。
     core: Mutex<Option<std::sync::Weak<crate::core::Core>>>,
+    /// 顶层 `hosts:` 映射（域名小写 → IP 或域名列表），整合方经 set_hosts 注入。
+    hosts: Mutex<HashMap<String, Vec<String>>>,
+    /// rule-providers 仓库（fake-ip-filter / nameserver-policy 的 `rule-set:` 引用）。
+    rule_providers: Mutex<Option<Arc<RuleProviderStore>>>,
+    /// store-fake-ip 落盘状态：(路径, 上次写入时刻)，None 表示不落盘。
+    persist: Mutex<Option<(PathBuf, Instant)>>,
 }
+
+/// store-fake-ip 默认落盘路径（当前目录）。
+pub const DEFAULT_FAKEIP_STORE_PATH: &str = ".dance-rs-fakeip.json";
 
 impl DnsState {
     fn new(cfg: &DnsConfig) -> Self {
         let (base, mask) = parse_range(&cfg.fake_ip_range).unwrap_or((0xC6120001, 0xFFFF0000));
         let (v6_base, _) = parse_range6(&cfg.fake_ip_range6).unwrap_or((u128::from(Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 1)), u128::MAX << 110));
-        Self {
+        let state = Self {
             cfg: cfg.clone(),
             next_ip: AtomicU32::new(base),
             ip_to_domain: Mutex::new(HashMap::new()),
@@ -135,13 +199,147 @@ impl DnsState {
             v6_ip_to_domain: Mutex::new(HashMap::new()),
             v6_domain_to_ip: Mutex::new(HashMap::new()),
             core: Mutex::new(None),
+            hosts: Mutex::new(HashMap::new()),
+            rule_providers: Mutex::new(None),
+            persist: Mutex::new(None),
+        };
+        if cfg.store_fake_ip {
+            state.set_store_fake_ip(true, None);
         }
+        state
     }
 
     /// 注入 Core 弱引用（respect-rules 路由查询用）。
+    /// 同时更新全局配置里的 Core 弱引用（proxy-server-nameserver 的 `#组名` 查询用）。
     pub fn set_core(&self, core: std::sync::Weak<crate::core::Core>) {
         if let Ok(mut guard) = self.core.lock() {
-            *guard = Some(core);
+            *guard = Some(core.clone());
+        }
+        install_global_core(&self.cfg, core);
+    }
+
+    /// 注入顶层 `hosts:` 映射（键域名大小写不敏感；值可为 IP 或域名，域名值答 CNAME）。
+    pub fn set_hosts(&self, hosts: HashMap<String, Vec<String>>) {
+        let normalized = hosts
+            .into_iter()
+            .map(|(k, v)| {
+                (
+                    k.trim().trim_end_matches('.').to_ascii_lowercase(),
+                    v.into_iter().map(|s| s.trim().to_string()).collect(),
+                )
+            })
+            .collect();
+        *lock(&self.hosts) = normalized;
+    }
+
+    /// 注入 rule-providers 仓库，供 fake-ip-filter / nameserver-policy 的
+    /// `rule-set:名字` 引用查询（与 Router 共用同一 Arc，刷新自动可见）。
+    pub fn set_rule_providers(&self, store: Arc<RuleProviderStore>) {
+        *lock(&self.rule_providers) = Some(store);
+    }
+
+    fn rule_providers(&self) -> Option<Arc<RuleProviderStore>> {
+        lock(&self.rule_providers).clone()
+    }
+
+    /// 开关 store-fake-ip 落盘。启用时先读回已有映射（path 为 None 用
+    /// 当前目录 `.dance-rs-fakeip.json`），之后 allocate 节流写 JSON。
+    pub fn set_store_fake_ip(&self, enabled: bool, path: Option<PathBuf>) {
+        if !enabled {
+            *lock(&self.persist) = None;
+            return;
+        }
+        let path = path.unwrap_or_else(|| PathBuf::from(DEFAULT_FAKEIP_STORE_PATH));
+        self.load_persisted(&path);
+        // 上次写入时刻回拨，使首次 allocate 立即落盘。
+        let last = Instant::now()
+            .checked_sub(Duration::from_secs(60))
+            .unwrap_or_else(Instant::now);
+        *lock(&self.persist) = Some((path, last));
+    }
+
+    /// 读回落盘的 fake-ip 映射（只接受落在 fake 网段内的条目），
+    /// 并把分配游标推到已用地址之后，避免新分配撞上旧映射。
+    fn load_persisted(&self, path: &PathBuf) {
+        let Ok(text) = std::fs::read_to_string(path) else {
+            return;
+        };
+        let Ok(doc) = serde_json::from_str::<serde_json::Value>(&text) else {
+            tracing::warn!("store-fake-ip: ignore corrupt {}", path.display());
+            return;
+        };
+        let mut count = 0usize;
+        if let Some(v4) = doc.get("v4").and_then(|v| v.as_object()) {
+            let mut max_used: Option<u32> = None;
+            for (domain, ip) in v4 {
+                let Some(ip) = ip.as_str().and_then(|s| s.parse::<Ipv4Addr>().ok()) else {
+                    continue;
+                };
+                if !self.is_fake(IpAddr::V4(ip)) {
+                    continue;
+                }
+                let key = domain.to_ascii_lowercase();
+                lock(&self.ip_to_domain).insert(ip, key.clone());
+                lock(&self.domain_to_ip).insert(key, ip);
+                max_used = Some(max_used.map_or(u32::from(ip), |m| m.max(u32::from(ip))));
+                count += 1;
+            }
+            if let Some(max) = max_used {
+                let next = max.wrapping_add(1);
+                if (next & self.mask) == (self.base & self.mask) {
+                    self.next_ip.store(next, Ordering::Relaxed);
+                }
+            }
+        }
+        if let Some(v6) = doc.get("v6").and_then(|v| v.as_object()) {
+            let mut max_used: Option<u128> = None;
+            for (domain, ip) in v6 {
+                let Some(ip) = ip.as_str().and_then(|s| s.parse::<Ipv6Addr>().ok()) else {
+                    continue;
+                };
+                if !self.is_fake(IpAddr::V6(ip)) {
+                    continue;
+                }
+                let key = domain.to_ascii_lowercase();
+                lock(&self.v6_ip_to_domain).insert(ip, key.clone());
+                lock(&self.v6_domain_to_ip).insert(key, ip);
+                max_used = Some(max_used.map_or(u128::from(ip), |m| m.max(u128::from(ip))));
+                count += 1;
+            }
+            if let Some(max) = max_used {
+                *lock(&self.v6_next) = max.wrapping_add(1);
+            }
+        }
+        if count > 0 {
+            tracing::info!("store-fake-ip: restored {count} mappings from {}", path.display());
+        }
+    }
+
+    /// 节流落盘（至多每 5 秒写一次，JSON：{"v4":{域名:IP},"v6":{域名:IP}}）。
+    fn maybe_persist(&self) {
+        let path = {
+            let mut guard = lock(&self.persist);
+            match guard.as_mut() {
+                Some((path, last)) if last.elapsed() >= Duration::from_secs(5) => {
+                    *last = Instant::now();
+                    path.clone()
+                }
+                _ => return,
+            }
+        };
+        let doc = serde_json::json!({
+            "v4": lock(&self.domain_to_ip)
+                .iter()
+                .map(|(d, ip)| (d.clone(), ip.to_string()))
+                .collect::<HashMap<_, _>>(),
+            "v6": lock(&self.v6_domain_to_ip)
+                .iter()
+                .map(|(d, ip)| (d.clone(), ip.to_string()))
+                .collect::<HashMap<_, _>>(),
+        });
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, doc.to_string()).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
         }
     }
 
@@ -171,6 +369,7 @@ impl DnsState {
         };
         lock(&self.v6_ip_to_domain).insert(ip, key.clone());
         lock(&self.v6_domain_to_ip).insert(key, ip);
+        self.maybe_persist();
         ip
     }
 
@@ -189,6 +388,7 @@ impl DnsState {
         });
         lock(&self.ip_to_domain).insert(ip, key.clone());
         lock(&self.domain_to_ip).insert(key, ip);
+        self.maybe_persist();
         ip
     }
 
@@ -257,11 +457,150 @@ impl DnsConfig {
     }
 }
 
+/// 全局 DNS 配置（供 `resolve_via_proxy_ns` 在无 DnsState 句柄处解析节点域名）。
+struct GlobalDns {
+    cfg: DnsConfig,
+    core: Option<std::sync::Weak<crate::core::Core>>,
+}
+
+static GLOBAL_DNS: OnceLock<Mutex<Option<GlobalDns>>> = OnceLock::new();
+
+fn global_dns() -> &'static Mutex<Option<GlobalDns>> {
+    GLOBAL_DNS.get_or_init(|| Mutex::new(None))
+}
+
+/// 安装/更新全局 DNS 配置（`start` 自动调用；DNS 未启用但配了
+/// proxy-server-nameserver 时整合方也可直接调）。保留已注入的 Core 弱引用。
+pub fn install_global(cfg: &DnsConfig) {
+    let mut guard = lock(global_dns());
+    match guard.as_mut() {
+        Some(g) => g.cfg = cfg.clone(),
+        None => {
+            *guard = Some(GlobalDns {
+                cfg: cfg.clone(),
+                core: None,
+            })
+        }
+    }
+}
+
+fn install_global_core(cfg: &DnsConfig, core: std::sync::Weak<crate::core::Core>) {
+    let mut guard = lock(global_dns());
+    match guard.as_mut() {
+        Some(g) => g.core = Some(core),
+        None => {
+            *guard = Some(GlobalDns {
+                cfg: cfg.clone(),
+                core: Some(core),
+            })
+        }
+    }
+}
+
+/// 拆分 nameserver 条目的 `#组名` 后缀：`223.5.5.5#PROXY` → (`223.5.5.5`, Some(`PROXY`))；
+/// 无后缀或后缀为空返回 (原条目, None)。
+pub fn split_server_group(server: &str) -> (String, Option<String>) {
+    let s = server.trim();
+    match s.rsplit_once('#') {
+        Some((addr, group)) if !addr.is_empty() && !group.trim().is_empty() => {
+            (addr.trim().to_string(), Some(group.trim().to_string()))
+        }
+        _ => (s.to_string(), None),
+    }
+}
+
+/// 是否配了 proxy-server-nameserver（整合方据此决定是否走 `resolve_via_proxy_ns`）。
+pub fn proxy_ns_configured() -> bool {
+    lock(global_dns())
+        .as_ref()
+        .map(|g| !g.cfg.proxy_server_nameserver.is_empty())
+        .unwrap_or(false)
+}
+
+/// 用 proxy-server-nameserver 解析域名（代理节点 server 域名专用，整合方在
+/// resolve_host 里优先调用）。未配置 / 全部失败返回 None，调用方回退系统解析。
+/// 条目带 `#组名` 时经该组（或节点名）转发查询，`#DIRECT` 或无后缀直连查询。
+tokio::task_local! {
+    /// 防 proxy-server-nameserver 经组查询时，组内节点域名解析又绕回来递归。
+    static IN_PROXY_NS: ();
+}
+
+pub async fn resolve_via_proxy_ns(host: &str) -> Option<IpAddr> {
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Some(ip);
+    }
+    if IN_PROXY_NS.try_with(|_| ()).is_ok() {
+        return None;
+    }
+    IN_PROXY_NS
+        .scope((), resolve_via_proxy_ns_inner(host))
+        .await
+}
+
+async fn resolve_via_proxy_ns_inner(host: &str) -> Option<IpAddr> {
+    let (cfg, core) = {
+        let guard = lock(global_dns());
+        let g = guard.as_ref()?;
+        if g.cfg.proxy_server_nameserver.is_empty() {
+            return None;
+        }
+        (g.cfg.clone(), g.core.as_ref().and_then(|w| w.upgrade()))
+    };
+    let query = build_query(host, 1);
+    for entry in &cfg.proxy_server_nameserver {
+        let (server, group) = split_server_group(entry);
+        let resp = match group.as_deref() {
+            None | Some("DIRECT") => {
+                query_upstream(&query, std::slice::from_ref(&server), &cfg.default_nameserver)
+                    .await
+            }
+            Some("REJECT") => None,
+            Some(name) => {
+                let Some(core) = &core else {
+                    tracing::warn!("proxy-server-nameserver #{name}: core not injected yet");
+                    continue;
+                };
+                // 按组/节点名取代表节点（relay 组取最后一跳），经它转发 DNS 查询。
+                let Some(proxy) = core.proxy_for_probe(name) else {
+                    tracing::warn!("proxy-server-nameserver #{name}: unknown group/node");
+                    continue;
+                };
+                let resolved = crate::proxy::Resolved::Single(proxy);
+                query_via_proxy(&query, &server, core, &resolved).await
+            }
+        };
+        if let Some(resp) = resp {
+            if let Some(ip) = extract_answer_ip(&resp, 1) {
+                return Some(ip);
+            }
+        }
+    }
+    None
+}
+
+/// 构造一个标准 A/AAAA 查询报文。
+fn build_query(name: &str, qtype: u16) -> Vec<u8> {
+    let mut q = Vec::with_capacity(name.len() + 18);
+    q.extend_from_slice(&[0x2a, 0x2a, 0x01, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0]);
+    for label in name.trim_end_matches('.').split('.') {
+        if label.is_empty() || label.len() > 63 {
+            continue;
+        }
+        q.push(label.len() as u8);
+        q.extend_from_slice(label.as_bytes());
+    }
+    q.push(0);
+    q.extend_from_slice(&qtype.to_be_bytes());
+    q.extend_from_slice(&1u16.to_be_bytes());
+    q
+}
+
 /// 启动内置 DNS 服务，返回共享状态与后台任务句柄。
 pub async fn start(
     mut cfg: DnsConfig,
 ) -> anyhow::Result<(Arc<DnsState>, tokio::task::JoinHandle<()>)> {
     cfg.normalize();
+    install_global(&cfg);
     let state = Arc::new(DnsState::new(&cfg));
     let sock = Arc::new(UdpSocket::bind(&cfg.listen).await?);
     tracing::info!("DNS server listening on {} (fake_ip={})", cfg.listen, cfg.fake_ip);
@@ -313,9 +652,24 @@ async fn handle_query(
     let qtype = u16::from_be_bytes([query[off], query[off + 1]]);
     let qclass = u16::from_be_bytes([query[off + 2], query[off + 3]]);
     let question_end = off + 4;
+    let question = &query[12..question_end];
 
+    // dns.ipv6=false：AAAA 直接回空 NOERROR，不分配 fake v6、也不走上游。
+    if qtype == 28 && !cfg.ipv6 {
+        return Ok(build_nodata(txid, question));
+    }
+
+    // hosts 映射优先于 fake-ip / 上游：IP 值直接答 A/AAAA，域名值答 CNAME
+    // （目标也在 hosts 里且有对应 IP 时一并附上地址记录）。
+    if cfg.use_hosts {
+        if let Some(resp) = hosts_answer(txid, question, &qname, qtype, qclass, state) {
+            return Ok(resp);
+        }
+    }
+
+    let store = state.rule_providers();
     // fake-ip 模式：对未被 filter 排除的域名直接分配假 IP（A → IPv4，AAAA → IPv6）。
-    if cfg.fake_ip && !is_filtered(&qname, &cfg.fake_ip_filter) {
+    if cfg.fake_ip && !is_filtered(&qname, &cfg.fake_ip_filter, store.as_deref()) {
         if qtype == 1 {
             let ip = state.allocate(&qname);
             tracing::debug!("dns fake-ip {qname} -> {ip}");
@@ -345,29 +699,124 @@ async fn handle_query(
     }
 
     // 转发到上游 DNS：nameserver-policy 优先，其次 nameserver，失败退 fallback。
-    let policy = cfg.policy_servers(&qname);
+    let policy = cfg.policy_servers(&qname, store.as_deref());
     let primary: &[String] = policy.as_deref().unwrap_or(&cfg.nameserver);
-    let upstream = query_upstream_routed(query, &qname, primary, cfg, state).await;
+    // direct-nameserver 只在未命中 policy 时接管 DIRECT 查询，避免覆盖 policy 指定。
+    let upstream =
+        query_upstream_routed(query, &qname, primary, cfg, state, policy.is_none()).await;
     let answer = match upstream {
         Some(resp) => extract_answer_ip(&resp, qtype),
         None if policy.is_none() && !cfg.fallback.is_empty() => {
-            match query_upstream_routed(query, &qname, &cfg.fallback, cfg, state).await {
+            match query_upstream_routed(query, &qname, &cfg.fallback, cfg, state, true).await {
                 Some(resp) => extract_answer_ip(&resp, qtype),
                 None => None,
             }
         }
         None => None,
     };
-    Ok(build_response(txid, &query[12..question_end], qtype, qclass, answer))
+    Ok(build_response(txid, question, qtype, qclass, answer))
+}
+
+/// hosts 命中时的应答；未命中返回 None（继续 fake-ip / 上游）。
+/// 命中但无对应记录类型（如只有 IPv4 值查 AAAA）回空 NOERROR，不走上游。
+fn hosts_answer(
+    txid: u16,
+    question: &[u8],
+    qname: &str,
+    qtype: u16,
+    qclass: u16,
+    state: &DnsState,
+) -> Option<Vec<u8>> {
+    let hosts = lock(&state.hosts);
+    let values = hosts.get(&qname.trim_end_matches('.').to_ascii_lowercase())?;
+    // IP 值优先按查询类型答。
+    for v in values {
+        if let Ok(ip) = v.parse::<IpAddr>() {
+            let matches = (qtype == 1 && ip.is_ipv4()) || (qtype == 28 && ip.is_ipv6());
+            if matches {
+                return Some(build_response(txid, question, qtype, qclass, Some(ip)));
+            }
+        }
+    }
+    // 域名值：答 CNAME；目标也在 hosts 且有对应 IP 时附地址记录。
+    if let Some(target) = values.iter().find(|v| v.parse::<IpAddr>().is_err()) {
+        let target = target.trim_end_matches('.').to_string();
+        let target_ip = hosts.get(&target.to_ascii_lowercase()).and_then(|vs| {
+            vs.iter()
+                .filter_map(|v| v.parse::<IpAddr>().ok())
+                .find(|ip| (qtype == 1 && ip.is_ipv4()) || (qtype == 28 && ip.is_ipv6()))
+        });
+        return Some(build_cname_response(
+            txid, question, qclass, &target, target_ip,
+        ));
+    }
+    Some(build_nodata(txid, question))
+}
+
+/// 构造 CNAME 应答（可选附一条目标的 A/AAAA 记录）。
+fn build_cname_response(
+    txid: u16,
+    question: &[u8],
+    qclass: u16,
+    target: &str,
+    target_ip: Option<IpAddr>,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(question.len() + 64);
+    out.extend_from_slice(&txid.to_be_bytes());
+    out.extend_from_slice(&0x8180u16.to_be_bytes());
+    out.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT
+    out.extend_from_slice(&(if target_ip.is_some() { 2u16 } else { 1u16 }).to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
+    out.extend_from_slice(question);
+    // CNAME 记录：name 指针指回 question，rdata 为目标域名（不压缩）。
+    let mut rdata = Vec::new();
+    for label in target.split('.') {
+        if label.is_empty() || label.len() > 63 {
+            continue;
+        }
+        rdata.push(label.len() as u8);
+        rdata.extend_from_slice(label.as_bytes());
+    }
+    rdata.push(0);
+    out.extend_from_slice(&[0xC0, 0x0C]);
+    out.extend_from_slice(&5u16.to_be_bytes()); // CNAME
+    out.extend_from_slice(&qclass.to_be_bytes());
+    out.extend_from_slice(&60u32.to_be_bytes());
+    out.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+    out.extend_from_slice(&rdata);
+    if let Some(ip) = target_ip {
+        // 地址记录：name 为目标域名全称。
+        out.extend_from_slice(&rdata);
+        match ip {
+            IpAddr::V4(v4) => {
+                out.extend_from_slice(&1u16.to_be_bytes());
+                out.extend_from_slice(&qclass.to_be_bytes());
+                out.extend_from_slice(&60u32.to_be_bytes());
+                out.extend_from_slice(&4u16.to_be_bytes());
+                out.extend_from_slice(&v4.octets());
+            }
+            IpAddr::V6(v6) => {
+                out.extend_from_slice(&28u16.to_be_bytes());
+                out.extend_from_slice(&qclass.to_be_bytes());
+                out.extend_from_slice(&60u32.to_be_bytes());
+                out.extend_from_slice(&16u16.to_be_bytes());
+                out.extend_from_slice(&v6.octets());
+            }
+        }
+    }
+    out
 }
 
 /// 按 respect-rules 决定直连查询还是经代理组转发到上游。
+/// `allow_direct_ns` 为真且规则判 DIRECT、配了 direct-nameserver 时，换用它查询。
 async fn query_upstream_routed(
     query: &[u8],
     qname: &str,
     servers: &[String],
     cfg: &DnsConfig,
     state: &DnsState,
+    allow_direct_ns: bool,
 ) -> Option<Vec<u8>> {
     if cfg.respect_rules {
         if let Some(core) = state.core() {
@@ -392,10 +841,14 @@ async fn query_upstream_routed(
                     }
                     return None;
                 }
+                if allow_direct_ns && !cfg.direct_nameserver.is_empty() {
+                    return query_upstream(query, &cfg.direct_nameserver, &cfg.default_nameserver)
+                        .await;
+                }
             }
         }
     }
-    query_upstream(query, servers).await
+    query_upstream(query, servers, &cfg.default_nameserver).await
 }
 
 /// 经代理出站查询上游 DNS：plain/tls 走 DNS-over-TCP，https 走 DoH POST。
@@ -405,8 +858,6 @@ async fn query_via_proxy(
     core: &Arc<crate::core::Core>,
     resolved: &crate::proxy::Resolved,
 ) -> Option<Vec<u8>> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
     let (host, port, kind) = parse_upstream(server)?;
     let target = crate::outbound::Target {
         host: host.clone(),
@@ -417,21 +868,10 @@ async fn query_via_proxy(
     let fut = async {
         match kind {
             UpstreamKind::Doh { path } => {
-                let mut tls = crate::outbound::tls::connect_any(stream, &host, false)
+                let tls = crate::outbound::tls::connect_any(stream, &host, false)
                     .await
                     .ok()?;
-                let req = format!(
-                    "POST {path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/dns-message\r\nAccept: application/dns-message\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    query.len()
-                );
-                tls.write_all(req.as_bytes()).await.ok()?;
-                tls.write_all(query).await.ok()?;
-                let mut raw = Vec::new();
-                tls.read_to_end(&mut raw).await.ok()?;
-                let split = raw.windows(4).position(|w| w == b"\r\n\r\n")? + 4;
-                let body = &raw[split..];
-                // chunked 传输时粗略解码；Content-Length 时 body 即报文。
-                decode_http_body(&raw[..split], body)
+                doh_post_over_stream(tls, &host, &path, query).await
             }
             UpstreamKind::Dot => {
                 let mut tls = crate::outbound::tls::connect_any(stream, &host, false)
@@ -561,16 +1001,22 @@ fn split_host_port(authority: &str, default_port: u16) -> (String, u16) {
     }
 }
 
-async fn query_upstream(query: &[u8], servers: &[String]) -> Option<Vec<u8>> {
+async fn query_upstream(
+    query: &[u8],
+    servers: &[String],
+    default_ns: &[String],
+) -> Option<Vec<u8>> {
     let txid = u16::from_be_bytes([query[0], query[1]]).wrapping_add(1);
     let mut out = query.to_vec();
     out[0..2].copy_from_slice(&txid.to_be_bytes());
     for s in servers {
         let resp = match parse_upstream(s) {
             Some((host, port, UpstreamKind::Doh { path })) => {
-                query_doh(&out, &host, port, &path).await
+                query_doh(&out, &host, port, &path, default_ns).await
             }
-            Some((host, port, UpstreamKind::Dot)) => query_dot(&out, &host, port).await,
+            Some((host, port, UpstreamKind::Dot)) => {
+                query_dot(&out, &host, port, default_ns).await
+            }
             _ => query_udp(&out, s).await,
         };
         if let Some(mut resp) = resp {
@@ -597,11 +1043,46 @@ async fn query_udp(out: &[u8], server: &str) -> Option<Vec<u8>> {
     }
 }
 
-/// DoT：TLS(853) 上的 DNS-over-TCP。
-async fn query_dot(query: &[u8], host: &str, port: u16) -> Option<Vec<u8>> {
-    let fut = async {
-        let tcp = tokio::net::TcpStream::connect((host, port)).await.ok()?;
-        let mut tls = crate::outbound::tls::connect_any(tcp, host, false)
+/// 用 default-nameserver（纯 UDP 服务器）查 DoH/DoT 上游主机名的 A 记录。
+/// 未配置 / 主机已是 IP / 全部失败返回 None，调用方回退系统解析。
+async fn resolve_via_default_ns(host: &str, default_ns: &[String]) -> Option<Ipv4Addr> {
+    if default_ns.is_empty() || host.parse::<IpAddr>().is_ok() {
+        return None;
+    }
+    let query = build_query(host, 1);
+    for entry in default_ns {
+        let (server, _) = split_server_group(entry);
+        // default-nameserver 只支持 plain UDP 条目，DoH/DoT 条目跳过防递归。
+        let Some((h, port, UpstreamKind::Udp)) = parse_upstream(&server) else {
+            continue;
+        };
+        let addr = if port == 53 { h } else { format!("{h}:{port}") };
+        if let Some(resp) = query_udp(&query, &addr).await {
+            if let Some(IpAddr::V4(ip)) = extract_answer_ip(&resp, 1) {
+                return Some(ip);
+            }
+        }
+    }
+    None
+}
+
+/// DoT：TLS(853) 上的 DNS-over-TCP。主机名为域名时先用 default-nameserver 解析。
+async fn query_dot(
+    query: &[u8],
+    host: &str,
+    port: u16,
+    default_ns: &[String],
+) -> Option<Vec<u8>> {
+    let resolved = resolve_via_default_ns(host, default_ns).await;
+    let host = host.to_string();
+    let fut = async move {
+        let tcp = match resolved {
+            Some(ip) => tokio::net::TcpStream::connect((ip, port)).await.ok()?,
+            None => tokio::net::TcpStream::connect((host.as_str(), port))
+                .await
+                .ok()?,
+        };
+        let mut tls = crate::outbound::tls::connect_any(tcp, &host, false)
             .await
             .ok()?;
         write_dns_tcp(&mut tls, query).await?;
@@ -613,9 +1094,54 @@ async fn query_dot(query: &[u8], host: &str, port: u16) -> Option<Vec<u8>> {
         .flatten()
 }
 
+/// 在已建 TLS 的流上发 DoH POST 并解出 DNS 报文（chunked 粗略解码）。
+async fn doh_post_over_stream<S>(mut tls: S, host: &str, path: &str, query: &[u8]) -> Option<Vec<u8>>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let req = format!(
+        "POST {path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/dns-message\r\nAccept: application/dns-message\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        query.len()
+    );
+    tls.write_all(req.as_bytes()).await.ok()?;
+    tls.write_all(query).await.ok()?;
+    let mut raw = Vec::new();
+    tls.read_to_end(&mut raw).await.ok()?;
+    let split = raw.windows(4).position(|w| w == b"\r\n\r\n")? + 4;
+    decode_http_body(&raw[..split], &raw[split..])
+}
+
 /// DoH：RFC 8484，POST application/dns-message，失败退 GET ?dns=base64url。
-/// reqwest 是 blocking 客户端，放 spawn_blocking 避免阻塞 runtime。
-async fn query_doh(query: &[u8], host: &str, port: u16, path: &str) -> Option<Vec<u8>> {
+/// 主机名为域名且 default-nameserver 解析成功时直连该 IP（SNI/Host 仍用主机名）；
+/// 否则 reqwest 是 blocking 客户端，放 spawn_blocking 避免阻塞 runtime。
+async fn query_doh(
+    query: &[u8],
+    host: &str,
+    port: u16,
+    path: &str,
+    default_ns: &[String],
+) -> Option<Vec<u8>> {
+    if let Some(ip) = resolve_via_default_ns(host, default_ns).await {
+        let host_owned = host.to_string();
+        let path_owned = path.to_string();
+        let query_owned = query.to_vec();
+        let fut = async move {
+            let tcp = tokio::net::TcpStream::connect((ip, port)).await.ok()?;
+            let tls = crate::outbound::tls::connect_any(tcp, &host_owned, false)
+                .await
+                .ok()?;
+            doh_post_over_stream(tls, &host_owned, &path_owned, &query_owned).await
+        };
+        if let Some(resp) = tokio::time::timeout(Duration::from_secs(5), fut)
+            .await
+            .ok()
+            .flatten()
+        {
+            return Some(resp);
+        }
+        // default-nameserver 路径失败则回退下面的系统解析路径。
+    }
     let url = if port == 443 {
         format!("https://{host}{path}")
     } else {
@@ -671,10 +1197,16 @@ async fn resolve_server(s: &str) -> Option<SocketAddr> {
     tokio::net::lookup_host((s, 53)).await.ok()?.next()
 }
 
-fn is_filtered(domain: &str, filters: &[String]) -> bool {
+fn is_filtered(domain: &str, filters: &[String], store: Option<&RuleProviderStore>) -> bool {
     let d = domain.to_ascii_lowercase();
     filters.iter().any(|f| {
-        let f = f.trim().to_ascii_lowercase();
+        let f = f.trim();
+        // `rule-set:名字` 引用 rule-provider（domain/classical 可查，ipcidr 不命中）。
+        if f.to_ascii_lowercase().starts_with("rule-set:") {
+            let name = f["rule-set:".len()..].trim();
+            return store.map(|s| s.matches_domain(name, &d)).unwrap_or(false);
+        }
+        let f = f.to_ascii_lowercase();
         if let Some(suffix) = f.strip_prefix('.') {
             d == suffix || d.ends_with(&format!(".{suffix}"))
         } else {
@@ -907,15 +1439,15 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            cfg.policy_servers("www.example.com").unwrap(),
+            cfg.policy_servers("www.example.com", None).unwrap(),
             vec!["https://dns.example/dns-query"]
         );
         assert_eq!(
-            cfg.policy_servers("a.sub.example.com").unwrap(),
+            cfg.policy_servers("a.sub.example.com", None).unwrap(),
             vec!["tls://dns.sub"]
         );
-        assert_eq!(cfg.policy_servers("x.cn").unwrap(), vec!["223.5.5.5"]);
-        assert!(cfg.policy_servers("other.org").is_none());
+        assert_eq!(cfg.policy_servers("x.cn", None).unwrap(), vec!["223.5.5.5"]);
+        assert!(cfg.policy_servers("other.org", None).is_none());
     }
 
     #[test]
@@ -953,11 +1485,11 @@ mod tests {
         q.push(0);
         q.extend_from_slice(&1u16.to_be_bytes());
         q.extend_from_slice(&1u16.to_be_bytes());
-        let resp = query_doh(&q, "dns.google", 443, "/dns-query")
+        let resp = query_doh(&q, "dns.google", 443, "/dns-query", &[])
             .await
             .expect("doh response");
         assert!(extract_answer_ip(&resp, 1).is_some(), "doh answer ip");
-        let resp = query_dot(&q, "1.1.1.1", 853).await.expect("dot response");
+        let resp = query_dot(&q, "1.1.1.1", 853, &[]).await.expect("dot response");
         assert!(extract_answer_ip(&resp, 1).is_some(), "dot answer ip");
     }
 
@@ -971,6 +1503,263 @@ mod tests {
             b"abcd"
         );
         assert!(decode_http_body(b"HTTP/1.1 500 Err\r\n\r\n", b"x").is_none());
+    }
+
+    #[test]
+    fn new_config_fields_parse() {
+        let cfg: DnsConfig = serde_yaml::from_str(
+            "ipv6: false\nproxy-server-nameserver: ['223.5.5.5#PROXY']\ndirect-nameserver: ['119.29.29.29']\ndefault-nameserver: ['223.5.5.5']\nuse-hosts: false\nstore-fake-ip: true\n",
+        )
+        .unwrap();
+        assert!(!cfg.ipv6);
+        assert_eq!(cfg.proxy_server_nameserver, vec!["223.5.5.5#PROXY"]);
+        assert_eq!(cfg.direct_nameserver, vec!["119.29.29.29"]);
+        assert_eq!(cfg.default_nameserver, vec!["223.5.5.5"]);
+        assert!(!cfg.use_hosts);
+        assert!(cfg.store_fake_ip);
+        // 缺省：ipv6 / use-hosts 为 true（保持旧行为 / 同 mihomo）。
+        let cfg: DnsConfig = serde_yaml::from_str("enable: true\n").unwrap();
+        assert!(cfg.ipv6);
+        assert!(cfg.use_hosts);
+        assert!(!cfg.store_fake_ip);
+    }
+
+    #[tokio::test]
+    async fn ipv6_false_aaaa_returns_empty() {
+        let cfg = DnsConfig {
+            fake_ip: true,
+            ipv6: false,
+            ..Default::default()
+        };
+        let state = DnsState::new(&cfg);
+        let resp = state.handle(&build_query("example.com", 28)).await.unwrap();
+        assert_eq!(u16::from_be_bytes([resp[6], resp[7]]), 0); // ANCOUNT = 0
+        assert_eq!(resp[3] & 0x0f, 0); // NOERROR
+        // 未分配 fake v6：首次 allocate_v6 仍是网段起点。
+        assert_eq!(
+            state.allocate_v6("example.com"),
+            Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 1)
+        );
+        // A 查询不受影响。
+        let resp = state.handle(&build_query("example.com", 1)).await.unwrap();
+        assert_eq!(u16::from_be_bytes([resp[6], resp[7]]), 1);
+    }
+
+    #[tokio::test]
+    async fn hosts_ip_and_cname_answers() {
+        let cfg = DnsConfig {
+            fake_ip: true,
+            ..Default::default()
+        };
+        let state = DnsState::new(&cfg);
+        state.set_hosts(HashMap::from([
+            ("Example.COM".to_string(), vec!["1.2.3.4".to_string()]),
+            ("alias.com".to_string(), vec!["example.com".to_string()]),
+            ("lonely.com".to_string(), vec!["target.org".to_string()]),
+            ("v6.com".to_string(), vec!["2001:db8::1".to_string()]),
+        ]));
+        // IP 值优先于 fake-ip。
+        let resp = state.handle(&build_query("example.com", 1)).await.unwrap();
+        assert_eq!(extract_answer_ip(&resp, 1), Some(IpAddr::from([1, 2, 3, 4])));
+        // 域名值：CNAME + 目标的 A 记录（ancount=2）。
+        let resp = state.handle(&build_query("alias.com", 1)).await.unwrap();
+        assert_eq!(u16::from_be_bytes([resp[6], resp[7]]), 2);
+        let (_, off) = parse_qname(&resp, 12).unwrap();
+        let ans = off + 4;
+        assert_eq!(&resp[ans..ans + 2], &[0xC0, 0x0C]);
+        assert_eq!(u16::from_be_bytes([resp[ans + 2], resp[ans + 3]]), 5); // CNAME
+        assert_eq!(extract_answer_ip(&resp, 1), Some(IpAddr::from([1, 2, 3, 4])));
+        // 目标不在 hosts：只有 CNAME 一条。
+        let resp = state.handle(&build_query("lonely.com", 1)).await.unwrap();
+        assert_eq!(u16::from_be_bytes([resp[6], resp[7]]), 1);
+        // 只有 IPv4 值查 AAAA：空 NOERROR，不走上游/fake。
+        let resp = state.handle(&build_query("example.com", 28)).await.unwrap();
+        assert_eq!(u16::from_be_bytes([resp[6], resp[7]]), 0);
+        // IPv6 值答 AAAA。
+        let resp = state.handle(&build_query("v6.com", 28)).await.unwrap();
+        assert_eq!(
+            extract_answer_ip(&resp, 28),
+            Some(IpAddr::V6(Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1)))
+        );
+        // use-hosts=false 时不查 hosts（回落 fake-ip）。
+        let cfg2 = DnsConfig {
+            fake_ip: true,
+            use_hosts: false,
+            ..Default::default()
+        };
+        let state2 = DnsState::new(&cfg2);
+        state2.set_hosts(HashMap::from([(
+            "example.com".to_string(),
+            vec!["1.2.3.4".to_string()],
+        )]));
+        let resp = state2.handle(&build_query("example.com", 1)).await.unwrap();
+        assert_eq!(
+            extract_answer_ip(&resp, 1),
+            Some(IpAddr::V4(state2.allocate("example.com")))
+        );
+    }
+
+    #[test]
+    fn rule_set_filter_and_policy() {
+        use crate::router::rule_provider::parse_text_ruleset;
+        let store = Arc::new(RuleProviderStore::new());
+        store.insert(
+            "cn",
+            parse_text_ruleset(b"+.example.cn\nads.example.com\n", "domain", "text").unwrap(),
+        );
+        store.insert(
+            "ips",
+            parse_text_ruleset(b"10.0.0.0/8\n", "ipcidr", "text").unwrap(),
+        );
+        // fake-ip-filter 的 rule-set: 引用。
+        let filters = vec!["rule-set:cn".to_string(), ".local".to_string()];
+        assert!(is_filtered("www.example.cn", &filters, Some(&store)));
+        assert!(is_filtered("x.ads.example.com", &filters, Some(&store)));
+        assert!(is_filtered("printer.local", &filters, Some(&store)));
+        assert!(!is_filtered("example.com", &filters, Some(&store)));
+        // 无 store 时 rule-set: 条目不命中（不 panic）。
+        assert!(!is_filtered("www.example.cn", &filters, None));
+        // nameserver-policy 的 rule-set: 键；后缀键优先于 rule-set 键。
+        let cfg: DnsConfig = serde_yaml::from_str(
+            "nameserver-policy:\n  'rule-set:cn': ['223.5.5.5']\n  'rule-set:ips': ['9.9.9.9']\n  '+.sub.example.cn': ['119.29.29.29']\n",
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.policy_servers("www.example.cn", Some(&store)).unwrap(),
+            vec!["223.5.5.5"]
+        );
+        assert_eq!(
+            cfg.policy_servers("a.sub.example.cn", Some(&store)).unwrap(),
+            vec!["119.29.29.29"],
+            "suffix key wins over rule-set key"
+        );
+        assert!(cfg.policy_servers("example.com", Some(&store)).is_none());
+        assert!(cfg.policy_servers("www.example.cn", None).is_none());
+    }
+
+    #[test]
+    fn split_server_group_parses() {
+        assert_eq!(
+            split_server_group("223.5.5.5#PROXY"),
+            ("223.5.5.5".to_string(), Some("PROXY".to_string()))
+        );
+        assert_eq!(
+            split_server_group("https://doh.pub/dns-query#节点组"),
+            (
+                "https://doh.pub/dns-query".to_string(),
+                Some("节点组".to_string())
+            )
+        );
+        assert_eq!(
+            split_server_group("tls://dns.google#DIRECT"),
+            ("tls://dns.google".to_string(), Some("DIRECT".to_string()))
+        );
+        assert_eq!(split_server_group("223.5.5.5"), ("223.5.5.5".to_string(), None));
+        assert_eq!(split_server_group("223.5.5.5#"), ("223.5.5.5#".to_string(), None));
+    }
+
+    #[tokio::test]
+    async fn resolve_via_proxy_ns_direct_udp() {
+        // #REJECT 直接跳过；#组名 但 Core 未注入时跳过（均不发网络请求）。
+        // 全局配置是进程级状态，相关断言都放在本测试内串行执行，避免并行互扰。
+        install_global(&DnsConfig {
+            proxy_server_nameserver: vec![
+                "223.5.5.5#REJECT".to_string(),
+                "223.5.5.5#NO-SUCH-GROUP".to_string(),
+            ],
+            ..Default::default()
+        });
+        assert_eq!(resolve_via_proxy_ns("node.example.com").await, None);
+        install_global(&DnsConfig::default());
+        // 本地 UDP 假上游：收到查询回 A=9.8.7.6。
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = sock.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 512];
+            while let Ok((n, peer)) = sock.recv_from(&mut buf).await {
+                let q = &buf[..n];
+                let Some((_, off)) = parse_qname(q, 12) else {
+                    continue;
+                };
+                let txid = u16::from_be_bytes([q[0], q[1]]);
+                let resp = build_response(
+                    txid,
+                    &q[12..off + 4],
+                    1,
+                    1,
+                    Some(IpAddr::from([9, 8, 7, 6])),
+                );
+                let _ = sock.send_to(&resp, peer).await;
+            }
+        });
+        // 沙箱环境可能禁止 UDP 发送：先直连探测，不通则跳过本测试的网络部分。
+        let probe = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut pbuf = vec![0u8; 512];
+        let udp_ok = probe
+            .send_to(&build_query("probe.example", 1), ("127.0.0.1", port))
+            .await
+            .is_ok()
+            && tokio::time::timeout(Duration::from_millis(500), probe.recv_from(&mut pbuf))
+                .await
+                .map(|r| r.is_ok())
+                .unwrap_or(false);
+        if !udp_ok {
+            eprintln!("skip resolve_via_proxy_ns_direct_udp: UDP loopback unavailable");
+            return;
+        }
+        let cfg = DnsConfig {
+            proxy_server_nameserver: vec![format!("127.0.0.1:{port}#DIRECT")],
+            ..Default::default()
+        };
+        install_global(&cfg);
+        assert!(proxy_ns_configured());
+        let ip = resolve_via_proxy_ns("node.example.com").await;
+        // 清理全局配置，避免污染其他测试。
+        install_global(&DnsConfig::default());
+        assert_eq!(ip, Some(IpAddr::from([9, 8, 7, 6])));
+        assert!(!proxy_ns_configured());
+        assert_eq!(resolve_via_proxy_ns("node.example.com").await, None);
+        // IP 直通。
+        assert_eq!(
+            resolve_via_proxy_ns("1.2.3.4").await,
+            Some(IpAddr::from([1, 2, 3, 4]))
+        );
+    }
+
+    #[test]
+    fn store_fake_ip_persists_and_restores() {
+        let path = std::env::temp_dir().join(format!(
+            "dance-fakeip-test-{}.json",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let cfg = DnsConfig::default();
+        let state = DnsState::new(&cfg);
+        state.set_store_fake_ip(true, Some(path.clone()));
+        let ip = state.allocate("example.com");
+        let ip6 = state.allocate_v6("example.com");
+        // 首次 allocate 立即落盘（5 秒节流内的后续分配等下一次触发才写）。
+        let doc: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(doc["v4"]["example.com"].as_str().unwrap(), ip.to_string());
+        // 重新启用会重置节流时钟，下一次 allocate 把 v4+v6 一并写出。
+        state.set_store_fake_ip(true, Some(path.clone()));
+        state.allocate("trigger.example");
+        let doc: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(doc["v4"]["example.com"].as_str().unwrap(), ip.to_string());
+        assert_eq!(doc["v6"]["example.com"].as_str().unwrap(), ip6.to_string());
+        // 新状态读回：同域名同 IP，新域名不撞旧映射。
+        let state2 = DnsState::new(&cfg);
+        state2.set_store_fake_ip(true, Some(path.clone()));
+        assert_eq!(state2.allocate("example.com"), ip);
+        assert_eq!(state2.allocate_v6("example.com"), ip6);
+        assert_ne!(state2.allocate("other.com"), ip);
+        assert_eq!(
+            state2.resolve_fake(IpAddr::V4(ip)).as_deref(),
+            Some("example.com")
+        );
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

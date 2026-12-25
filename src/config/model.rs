@@ -1,6 +1,6 @@
 //! Clash 配置数据模型。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
 
@@ -44,6 +44,15 @@ pub struct Config {
     /// RULE-SET 规则集来源（本地文件或远程下载）。
     #[serde(alias = "rule-providers", default)]
     pub rule_providers: HashMap<String, RuleProviderConfig>,
+    /// 代理节点订阅来源（proxy-providers，http/file/inline）。
+    #[serde(alias = "proxy-providers", default)]
+    pub proxy_providers: HashMap<String, ProxyProviderConfig>,
+    /// profile 段（store-selected / store-fake-ip）。
+    #[serde(default)]
+    pub profile: ProfileConfig,
+    /// hosts 段：域名 -> IP 列表（兼容单字符串写法）。
+    #[serde(default, deserialize_with = "de_hosts")]
+    pub hosts: HashMap<String, Vec<String>>,
     /// 内置 DNS 配置。
     #[serde(default)]
     pub dns: crate::dns::DnsConfig,
@@ -58,9 +67,80 @@ pub struct Config {
     /// 域名嗅探配置（sniffer 段）。
     #[serde(default)]
     pub sniffer: SnifferConfig,
+    /// tproxy 入站端口（仅存取回显，入站实现不在本路）。
+    #[serde(alias = "tproxy-port", default)]
+    pub tproxy_port: u16,
+    /// find-process-mode（always/strict/off，仅存取回显）。
+    #[serde(alias = "find-process-mode", default)]
+    pub find_process_mode: Option<String>,
+    #[serde(alias = "unified-delay", default)]
+    pub unified_delay: bool,
+    #[serde(alias = "tcp-concurrent", default)]
+    pub tcp_concurrent: bool,
+    #[serde(alias = "keep-alive-interval", default)]
+    pub keep_alive_interval: Option<serde_yaml::Value>,
+    #[serde(alias = "keep-alive-idle", default)]
+    pub keep_alive_idle: Option<serde_yaml::Value>,
+    #[serde(alias = "disable-keep-alive", default)]
+    pub disable_keep_alive: bool,
+    /// external-ui 目录（仅存取回显）。
+    #[serde(alias = "external-ui", default)]
+    pub external_ui: Option<String>,
+    #[serde(alias = "external-ui-url", default)]
+    pub external_ui_url: Option<String>,
+    #[serde(alias = "lgbm-auto-update", default)]
+    pub lgbm_auto_update: Option<serde_yaml::Value>,
+    #[serde(alias = "lgbm-update-interval", default)]
+    pub lgbm_update_interval: Option<serde_yaml::Value>,
+    #[serde(alias = "lgbm-model-url", default)]
+    pub lgbm_model_url: Option<serde_yaml::Value>,
+    #[serde(alias = "geo-auto-update", default)]
+    pub geo_auto_update: bool,
+    #[serde(alias = "geo-update-interval", default)]
+    pub geo_update_interval: Option<serde_yaml::Value>,
+    #[serde(alias = "geox-url", default)]
+    pub geox_url: Option<serde_yaml::Value>,
+    /// listeners 段原样存取（供 /configs 回显，入站实现不在本路）。
+    #[serde(default)]
+    pub listeners: Vec<serde_yaml::Value>,
+    /// 节点名 -> dialer-proxy（前置代理）映射，解析时从 proxies 段提取，不参与反序列化。
+    #[serde(skip)]
+    pub dialer_proxies: HashMap<String, String>,
     /// 配置解析期间收集的可读警告（不支持的节点/组/规则），不参与反序列化。
     #[serde(skip)]
     pub warnings: Vec<String>,
+}
+
+/// profile 段。
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct ProfileConfig {
+    #[serde(alias = "store-selected")]
+    pub store_selected: bool,
+    #[serde(alias = "store-fake-ip")]
+    pub store_fake_ip: bool,
+}
+
+/// hosts 段：值兼容单字符串与字符串列表。
+fn de_hosts<'de, D>(deserializer: D) -> Result<HashMap<String, Vec<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_yaml::Value>::deserialize(deserializer)?;
+    let mut out = HashMap::new();
+    if let Some(serde_yaml::Value::Mapping(map)) = value {
+        for (k, v) in map {
+            let Some(key) = k.as_str().map(str::to_string) else { continue };
+            let vals = match v {
+                serde_yaml::Value::Sequence(items) => {
+                    items.into_iter().filter_map(yaml_scalar_to_string).collect()
+                }
+                other => yaml_scalar_to_string(other).into_iter().collect(),
+            };
+            out.insert(key, vals);
+        }
+    }
+    Ok(out)
 }
 
 thread_local! {
@@ -82,6 +162,21 @@ pub struct TunConfig {
     pub stack: Option<String>,
     #[serde(alias = "file-descriptor")]
     pub file_descriptor: Option<i32>,
+    #[serde(default)]
+    pub mtu: Option<usize>,
+    #[serde(default)]
+    pub device: Option<String>,
+    /// dns-hijack 列表（兼容单字符串），存取回显。
+    #[serde(alias = "dns-hijack", default, deserialize_with = "de_string_or_vec")]
+    pub dns_hijack: Vec<String>,
+    #[serde(alias = "auto-route", default)]
+    pub auto_route: bool,
+    #[serde(alias = "strict-route", default)]
+    pub strict_route: bool,
+    #[serde(alias = "auto-redirect", default)]
+    pub auto_redirect: bool,
+    #[serde(alias = "auto-detect-interface", default)]
+    pub auto_detect_interface: bool,
 }
 
 /// 域名嗅探配置（`sniffer:` 段，Clash 语法子集）。
@@ -286,13 +381,14 @@ impl SnifferConfig {
                 _ => None,
             };
         }
-        for (proto, ports) in &self.sniff {
-            if ports.contains(port) {
-                return match proto.to_ascii_uppercase().as_str() {
-                    "TLS" => Some("TLS"),
-                    "HTTP" => Some("HTTP"),
-                    _ => None,
-                };
+        // 确定性优先级 TLS > HTTP：同端口多协议重叠（如 HTTP 范围含 8443、
+        // TLS 也配 8443）时 TLS 优先，不受 HashMap 迭代顺序影响。
+        // QUIC 等其他协议不返回嗅探协议，也不能遮蔽 TLS/HTTP。
+        for proto in ["TLS", "HTTP"] {
+            for (name, ports) in &self.sniff {
+                if name.eq_ignore_ascii_case(proto) && ports.contains(port) {
+                    return Some(proto);
+                }
             }
         }
         None
@@ -318,11 +414,31 @@ impl Default for Config {
             proxy_groups: Vec::new(),
             rules: Vec::new(),
             rule_providers: HashMap::new(),
+            proxy_providers: HashMap::new(),
+            profile: ProfileConfig::default(),
+            hosts: HashMap::new(),
             dns: Default::default(),
             external_controller: None,
             secret: None,
             tun: None,
             sniffer: SnifferConfig::default(),
+            tproxy_port: 0,
+            find_process_mode: None,
+            unified_delay: false,
+            tcp_concurrent: false,
+            keep_alive_interval: None,
+            keep_alive_idle: None,
+            disable_keep_alive: false,
+            external_ui: None,
+            external_ui_url: None,
+            lgbm_auto_update: None,
+            lgbm_update_interval: None,
+            lgbm_model_url: None,
+            geo_auto_update: false,
+            geo_update_interval: None,
+            geox_url: None,
+            listeners: Vec::new(),
+            dialer_proxies: HashMap::new(),
             warnings: Vec::new(),
         }
     }
@@ -337,81 +453,32 @@ impl Config {
     /// 从 YAML 字符串解析配置（供 Android 等内嵌宿主调用）。
     pub fn from_str(text: &str) -> anyhow::Result<Self> {
         CONFIG_WARNINGS.with(|w| w.borrow_mut().clear());
-        let mut value: serde_yaml::Value = serde_yaml::from_str(text)?;
-        expand_include_all(&mut value);
+        let value: serde_yaml::Value = serde_yaml::from_str(text)?;
+        // 节点自带的 dialer-proxy 在反序列化前提取（Proxy 变体不加字段，避免全变体改动）。
+        let dialer_proxies = extract_dialer_proxies(&value);
         let mut cfg: Config = serde_yaml::from_value(value)?;
+        cfg.dialer_proxies = dialer_proxies;
         cfg.warnings = CONFIG_WARNINGS.with(|w| w.borrow().clone());
         Ok(cfg)
     }
 }
 
-/// 展开 mihomo 代理组的 `include-all` / `exclude-type` 写法。
-fn expand_include_all(value: &mut serde_yaml::Value) {
-    let Some(doc) = value.as_mapping_mut() else {
-        return;
-    };
-    let Some(proxies) = doc
-        .get("proxies")
-        .and_then(|p| p.as_sequence())
-        .cloned()
-    else {
-        return;
-    };
-    let mut types = HashMap::new();
-    for p in proxies {
-        if let Some(m) = p.as_mapping() {
-            if let (Some(name), Some(kind)) = (
-                m.get("name").and_then(|n| n.as_str()),
-                m.get("type").and_then(|t| t.as_str()),
+/// 从 proxies 段提取每个节点的 `dialer-proxy`（前置代理名/组名）。
+fn extract_dialer_proxies(value: &serde_yaml::Value) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    if let Some(proxies) = value.get("proxies").and_then(|p| p.as_sequence()) {
+        for p in proxies {
+            if let (Some(name), Some(dialer)) = (
+                p.get("name").and_then(|n| n.as_str()),
+                p.get("dialer-proxy").and_then(|d| d.as_str()),
             ) {
-                types.insert(name.to_string(), kind.to_string());
+                if !dialer.is_empty() {
+                    out.insert(name.to_string(), dialer.to_string());
+                }
             }
         }
     }
-    let Some(groups) = doc
-        .get_mut("proxy-groups")
-        .and_then(|g| g.as_sequence_mut())
-    else {
-        return;
-    };
-    for group in groups {
-        let Some(m) = group.as_mapping_mut() else {
-            continue;
-        };
-        if !m
-            .get("include-all")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false)
-        {
-            continue;
-        }
-        let exclude: Vec<String> = m
-            .get("exclude-type")
-            .and_then(|v| v.as_sequence())
-            .map(|seq| {
-                seq.iter()
-                    .filter_map(|x| x.as_str().map(str::to_ascii_lowercase))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let mut members = m
-            .get("proxies")
-            .and_then(|v| v.as_sequence())
-            .cloned()
-            .unwrap_or_default();
-        let mut seen: HashSet<String> = members
-            .iter()
-            .filter_map(|v| v.as_str().map(str::to_string))
-            .collect();
-        for (name, kind) in &types {
-            if exclude.iter().any(|e| e == kind) || seen.contains(name) {
-                continue;
-            }
-            seen.insert(name.clone());
-            members.push(serde_yaml::Value::String(name.clone()));
-        }
-        m.insert("proxies".into(), serde_yaml::Value::Sequence(members));
-    }
+    out
 }
 
 /// 出站代理节点。
@@ -601,8 +668,38 @@ pub enum Proxy {
         #[serde(default)]
         udp: bool,
     },
+    /// CNS（CONNECT 伪装 + xor 流，jieluojun/mihomo transport/cns）。
+    #[serde(rename = "cns")]
+    Cns {
+        name: String,
+        server: String,
+        port: u16,
+        /// 承载加密目标的请求头名，默认 Meng。
+        #[serde(default = "default_cns_key")]
+        key: String,
+        #[serde(default)]
+        password: String,
+        /// UDP 握手标志行，默认 httpUDP。
+        #[serde(default = "default_cns_flag")]
+        flag: String,
+        #[serde(default)]
+        udp: bool,
+        /// 伪装请求头（Host 决定 CONNECT 目标行），兼容单值/列表写法。
+        #[serde(default, deserialize_with = "de_headers_single")]
+        headers: HashMap<String, String>,
+        #[serde(default)]
+        servername: Option<String>,
+    },
     /// 暂不支持的协议类型：保留名称以便界面展示，选中时给出明确错误。
     Unsupported { name: String, kind: String },
+}
+
+fn default_cns_key() -> String {
+    "Meng".to_string()
+}
+
+fn default_cns_flag() -> String {
+    "httpUDP".to_string()
 }
 
 /// REALITY 握手参数（X25519 公钥 + short id）。
@@ -628,6 +725,35 @@ where
             .filter_map(yaml_scalar_to_string)
             .collect(),
         Some(other) => yaml_scalar_to_string(other).into_iter().collect(),
+    })
+}
+
+/// 兼容竖线字符串（`ss|vmess|dns`）与字符串列表（exclude-type 写法）。
+fn de_pipe_or_vec<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_yaml::Value>::deserialize(deserializer)?;
+    Ok(match value {
+        None | Some(serde_yaml::Value::Null) => Vec::new(),
+        Some(serde_yaml::Value::Sequence(items)) => items
+            .into_iter()
+            .filter_map(yaml_scalar_to_string)
+            .flat_map(|s| {
+                s.split('|')
+                    .map(|x| x.trim().to_string())
+                    .filter(|x| !x.is_empty())
+                    .collect::<Vec<_>>()
+            })
+            .collect(),
+        Some(other) => yaml_scalar_to_string(other)
+            .map(|s| {
+                s.split('|')
+                    .map(|x| x.trim().to_string())
+                    .filter(|x| !x.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default(),
     })
 }
 
@@ -799,6 +925,7 @@ impl Proxy {
             | Proxy::Trojan { server, port, .. }
             | Proxy::Hysteria2 { server, port, .. }
             | Proxy::Tuic { server, port, .. }
+            | Proxy::Cns { server, port, .. }
             | Proxy::Wireguard { server, port, .. } => Some((server.clone(), *port)),
             Proxy::Direct { .. } | Proxy::Dns { .. } | Proxy::Unsupported { .. } => None,
         }
@@ -817,7 +944,27 @@ impl Proxy {
             | Proxy::Hysteria2 { name, .. }
             | Proxy::Tuic { name, .. }
             | Proxy::Wireguard { name, .. }
+            | Proxy::Cns { name, .. }
             | Proxy::Unsupported { name, .. } => name,
+        }
+    }
+
+    /// 配置里的 type 名（小写，exclude-type 筛选与展示用）。
+    pub fn type_name(&self) -> &str {
+        match self {
+            Proxy::Direct { .. } => "direct",
+            Proxy::Shadowsocks { .. } => "ss",
+            Proxy::Socks5 { .. } => "socks5",
+            Proxy::Http { .. } => "http",
+            Proxy::Vmess { .. } => "vmess",
+            Proxy::Vless { .. } => "vless",
+            Proxy::Trojan { .. } => "trojan",
+            Proxy::Dns { .. } => "dns",
+            Proxy::Hysteria2 { .. } => "hysteria2",
+            Proxy::Tuic { .. } => "tuic",
+            Proxy::Wireguard { .. } => "wireguard",
+            Proxy::Cns { .. } => "cns",
+            Proxy::Unsupported { kind, .. } => kind.as_str(),
         }
     }
 }
@@ -833,6 +980,27 @@ pub enum ProxyGroup {
         name: String,
         #[serde(default)]
         proxies: Vec<String>,
+        /// use: 引用的 proxy-providers 名列表。
+        #[serde(default, rename = "use")]
+        use_providers: Vec<String>,
+        /// 按名字正则筛选 use/include-all 来源成员。
+        #[serde(default)]
+        filter: Option<String>,
+        #[serde(default, alias = "exclude-filter")]
+        exclude_filter: Option<String>,
+        /// 按类型排除（兼容 `ss|vmess` 竖线字符串与列表）。
+        #[serde(default, alias = "exclude-type", deserialize_with = "de_pipe_or_vec")]
+        exclude_type: Vec<String>,
+        #[serde(default)]
+        icon: Option<String>,
+        #[serde(default, alias = "include-all")]
+        include_all: bool,
+        #[serde(default, alias = "include-all-proxies")]
+        include_all_proxies: bool,
+        #[serde(default, alias = "include-all-providers")]
+        include_all_providers: bool,
+        #[serde(default)]
+        hidden: bool,
     },
     /// 自动测速选择最快节点。
     #[serde(rename = "url-test", alias = "urltest")]
@@ -840,6 +1008,27 @@ pub enum ProxyGroup {
         name: String,
         #[serde(default)]
         proxies: Vec<String>,
+        /// use: 引用的 proxy-providers 名列表。
+        #[serde(default, rename = "use")]
+        use_providers: Vec<String>,
+        /// 按名字正则筛选 use/include-all 来源成员。
+        #[serde(default)]
+        filter: Option<String>,
+        #[serde(default, alias = "exclude-filter")]
+        exclude_filter: Option<String>,
+        /// 按类型排除（兼容 `ss|vmess` 竖线字符串与列表）。
+        #[serde(default, alias = "exclude-type", deserialize_with = "de_pipe_or_vec")]
+        exclude_type: Vec<String>,
+        #[serde(default)]
+        icon: Option<String>,
+        #[serde(default, alias = "include-all")]
+        include_all: bool,
+        #[serde(default, alias = "include-all-proxies")]
+        include_all_proxies: bool,
+        #[serde(default, alias = "include-all-providers")]
+        include_all_providers: bool,
+        #[serde(default)]
+        hidden: bool,
         #[serde(default = "default_test_url")]
         url: String,
         #[serde(default = "default_interval")]
@@ -851,6 +1040,27 @@ pub enum ProxyGroup {
         name: String,
         #[serde(default)]
         proxies: Vec<String>,
+        /// use: 引用的 proxy-providers 名列表。
+        #[serde(default, rename = "use")]
+        use_providers: Vec<String>,
+        /// 按名字正则筛选 use/include-all 来源成员。
+        #[serde(default)]
+        filter: Option<String>,
+        #[serde(default, alias = "exclude-filter")]
+        exclude_filter: Option<String>,
+        /// 按类型排除（兼容 `ss|vmess` 竖线字符串与列表）。
+        #[serde(default, alias = "exclude-type", deserialize_with = "de_pipe_or_vec")]
+        exclude_type: Vec<String>,
+        #[serde(default)]
+        icon: Option<String>,
+        #[serde(default, alias = "include-all")]
+        include_all: bool,
+        #[serde(default, alias = "include-all-proxies")]
+        include_all_proxies: bool,
+        #[serde(default, alias = "include-all-providers")]
+        include_all_providers: bool,
+        #[serde(default)]
+        hidden: bool,
         #[serde(default = "default_test_url")]
         url: String,
         #[serde(default = "default_interval")]
@@ -862,6 +1072,27 @@ pub enum ProxyGroup {
         name: String,
         #[serde(default)]
         proxies: Vec<String>,
+        /// use: 引用的 proxy-providers 名列表。
+        #[serde(default, rename = "use")]
+        use_providers: Vec<String>,
+        /// 按名字正则筛选 use/include-all 来源成员。
+        #[serde(default)]
+        filter: Option<String>,
+        #[serde(default, alias = "exclude-filter")]
+        exclude_filter: Option<String>,
+        /// 按类型排除（兼容 `ss|vmess` 竖线字符串与列表）。
+        #[serde(default, alias = "exclude-type", deserialize_with = "de_pipe_or_vec")]
+        exclude_type: Vec<String>,
+        #[serde(default)]
+        icon: Option<String>,
+        #[serde(default, alias = "include-all")]
+        include_all: bool,
+        #[serde(default, alias = "include-all-proxies")]
+        include_all_proxies: bool,
+        #[serde(default, alias = "include-all-providers")]
+        include_all_providers: bool,
+        #[serde(default)]
+        hidden: bool,
         #[serde(default = "default_test_url")]
         url: String,
         #[serde(default = "default_interval")]
@@ -876,6 +1107,27 @@ pub enum ProxyGroup {
         name: String,
         #[serde(default)]
         proxies: Vec<String>,
+        /// use: 引用的 proxy-providers 名列表。
+        #[serde(default, rename = "use")]
+        use_providers: Vec<String>,
+        /// 按名字正则筛选 use/include-all 来源成员。
+        #[serde(default)]
+        filter: Option<String>,
+        #[serde(default, alias = "exclude-filter")]
+        exclude_filter: Option<String>,
+        /// 按类型排除（兼容 `ss|vmess` 竖线字符串与列表）。
+        #[serde(default, alias = "exclude-type", deserialize_with = "de_pipe_or_vec")]
+        exclude_type: Vec<String>,
+        #[serde(default)]
+        icon: Option<String>,
+        #[serde(default, alias = "include-all")]
+        include_all: bool,
+        #[serde(default, alias = "include-all-proxies")]
+        include_all_proxies: bool,
+        #[serde(default, alias = "include-all-providers")]
+        include_all_providers: bool,
+        #[serde(default)]
+        hidden: bool,
         #[serde(default)]
         url: String,
         #[serde(default)]
@@ -887,6 +1139,27 @@ pub enum ProxyGroup {
         name: String,
         #[serde(default)]
         proxies: Vec<String>,
+        /// use: 引用的 proxy-providers 名列表。
+        #[serde(default, rename = "use")]
+        use_providers: Vec<String>,
+        /// 按名字正则筛选 use/include-all 来源成员。
+        #[serde(default)]
+        filter: Option<String>,
+        #[serde(default, alias = "exclude-filter")]
+        exclude_filter: Option<String>,
+        /// 按类型排除（兼容 `ss|vmess` 竖线字符串与列表）。
+        #[serde(default, alias = "exclude-type", deserialize_with = "de_pipe_or_vec")]
+        exclude_type: Vec<String>,
+        #[serde(default)]
+        icon: Option<String>,
+        #[serde(default, alias = "include-all")]
+        include_all: bool,
+        #[serde(default, alias = "include-all-proxies")]
+        include_all_proxies: bool,
+        #[serde(default, alias = "include-all-providers")]
+        include_all_providers: bool,
+        #[serde(default)]
+        hidden: bool,
     },
 }
 
@@ -944,6 +1217,111 @@ impl ProxyGroup {
             | ProxyGroup::Relay { proxies, .. } => proxies,
         }
     }
+
+    /// use 引用的 proxy-providers 名列表。
+    pub fn use_providers(&self) -> &[String] {
+        match self {
+            ProxyGroup::Select { use_providers, .. }
+            | ProxyGroup::UrlTest { use_providers, .. }
+            | ProxyGroup::Fallback { use_providers, .. }
+            | ProxyGroup::LoadBalance { use_providers, .. }
+            | ProxyGroup::Smart { use_providers, .. }
+            | ProxyGroup::Relay { use_providers, .. } => use_providers,
+        }
+    }
+
+    pub fn filter(&self) -> Option<&str> {
+        match self {
+            ProxyGroup::Select { filter, .. }
+            | ProxyGroup::UrlTest { filter, .. }
+            | ProxyGroup::Fallback { filter, .. }
+            | ProxyGroup::LoadBalance { filter, .. }
+            | ProxyGroup::Smart { filter, .. }
+            | ProxyGroup::Relay { filter, .. } => filter.as_deref(),
+        }
+    }
+
+    pub fn exclude_filter(&self) -> Option<&str> {
+        match self {
+            ProxyGroup::Select { exclude_filter, .. }
+            | ProxyGroup::UrlTest { exclude_filter, .. }
+            | ProxyGroup::Fallback { exclude_filter, .. }
+            | ProxyGroup::LoadBalance { exclude_filter, .. }
+            | ProxyGroup::Smart { exclude_filter, .. }
+            | ProxyGroup::Relay { exclude_filter, .. } => exclude_filter.as_deref(),
+        }
+    }
+
+    pub fn exclude_type(&self) -> &[String] {
+        match self {
+            ProxyGroup::Select { exclude_type, .. }
+            | ProxyGroup::UrlTest { exclude_type, .. }
+            | ProxyGroup::Fallback { exclude_type, .. }
+            | ProxyGroup::LoadBalance { exclude_type, .. }
+            | ProxyGroup::Smart { exclude_type, .. }
+            | ProxyGroup::Relay { exclude_type, .. } => exclude_type,
+        }
+    }
+
+    pub fn icon(&self) -> Option<&str> {
+        match self {
+            ProxyGroup::Select { icon, .. }
+            | ProxyGroup::UrlTest { icon, .. }
+            | ProxyGroup::Fallback { icon, .. }
+            | ProxyGroup::LoadBalance { icon, .. }
+            | ProxyGroup::Smart { icon, .. }
+            | ProxyGroup::Relay { icon, .. } => icon.as_deref(),
+        }
+    }
+
+    pub fn hidden(&self) -> bool {
+        match self {
+            ProxyGroup::Select { hidden, .. }
+            | ProxyGroup::UrlTest { hidden, .. }
+            | ProxyGroup::Fallback { hidden, .. }
+            | ProxyGroup::LoadBalance { hidden, .. }
+            | ProxyGroup::Smart { hidden, .. }
+            | ProxyGroup::Relay { hidden, .. } => *hidden,
+        }
+    }
+
+    /// include-all（含全部节点与 provider 节点）。
+    pub fn include_all(&self) -> bool {
+        match self {
+            ProxyGroup::Select { include_all, .. }
+            | ProxyGroup::UrlTest { include_all, .. }
+            | ProxyGroup::Fallback { include_all, .. }
+            | ProxyGroup::LoadBalance { include_all, .. }
+            | ProxyGroup::Smart { include_all, .. }
+            | ProxyGroup::Relay { include_all, .. } => *include_all,
+        }
+    }
+
+    /// include-all-proxies（仅配置内节点）；include-all 时也为真。
+    pub fn include_all_proxies(&self) -> bool {
+        self.include_all()
+            || match self {
+                ProxyGroup::Select { include_all_proxies, .. }
+                | ProxyGroup::UrlTest { include_all_proxies, .. }
+                | ProxyGroup::Fallback { include_all_proxies, .. }
+                | ProxyGroup::LoadBalance { include_all_proxies, .. }
+                | ProxyGroup::Smart { include_all_proxies, .. }
+                | ProxyGroup::Relay { include_all_proxies, .. } => *include_all_proxies,
+            }
+    }
+
+    /// include-all-providers（仅 provider 节点）；include-all 时也为真。
+    pub fn include_all_providers(&self) -> bool {
+        self.include_all()
+            || match self {
+                ProxyGroup::Select { include_all_providers, .. }
+                | ProxyGroup::UrlTest { include_all_providers, .. }
+                | ProxyGroup::Fallback { include_all_providers, .. }
+                | ProxyGroup::LoadBalance { include_all_providers, .. }
+                | ProxyGroup::Smart { include_all_providers, .. }
+                | ProxyGroup::Relay { include_all_providers, .. } => *include_all_providers,
+            }
+    }
 }
 
 /// 规则集来源定义（rule-providers）。
@@ -980,6 +1358,99 @@ impl Default for RuleProviderConfig {
     }
 }
 
+/// 代理节点订阅来源定义（proxy-providers）。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct ProxyProviderConfig {
+    /// http / file / inline。
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub url: Option<String>,
+    /// 本地缓存/文件路径（http 时作缓存，file 时为来源）。
+    pub path: Option<String>,
+    /// 自动刷新间隔秒，0 表示不刷新。
+    pub interval: u64,
+    /// 下载订阅时经此组/节点出口（mihomo proxy 字段）。
+    pub proxy: Option<String>,
+    #[serde(alias = "health-check", default)]
+    pub health_check: Option<HealthCheckConfig>,
+    /// 节点改写（additional-prefix / override-expr / dialer-proxy）。
+    #[serde(rename = "override", default)]
+    pub override_: Option<ProviderOverride>,
+    /// 按名字正则筛选 provider 节点。
+    pub filter: Option<String>,
+    #[serde(alias = "exclude-filter", default)]
+    pub exclude_filter: Option<String>,
+    #[serde(alias = "exclude-type", default, deserialize_with = "de_pipe_or_vec")]
+    pub exclude_type: Vec<String>,
+    /// http 下载附加请求头（mihomo header 段，多值兼容）。
+    #[serde(default, deserialize_with = "de_headers_multi")]
+    pub header: HashMap<String, Vec<String>>,
+    /// inline 类型直接内嵌的节点列表。
+    #[serde(default)]
+    pub payload: Vec<serde_yaml::Value>,
+}
+
+impl Default for ProxyProviderConfig {
+    fn default() -> Self {
+        Self {
+            kind: "http".to_string(),
+            url: None,
+            path: None,
+            interval: 0,
+            proxy: None,
+            health_check: None,
+            override_: None,
+            filter: None,
+            exclude_filter: None,
+            exclude_type: Vec::new(),
+            header: HashMap::new(),
+            payload: Vec::new(),
+        }
+    }
+}
+
+/// provider 健康检查配置。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct HealthCheckConfig {
+    pub enable: bool,
+    pub url: Option<String>,
+    /// 探测间隔秒。
+    pub interval: u64,
+    /// 单次探测超时毫秒（mihomo 语义；0 用默认 5000）。
+    pub timeout: u64,
+    pub lazy: bool,
+}
+
+impl Default for HealthCheckConfig {
+    fn default() -> Self {
+        Self {
+            enable: false,
+            url: None,
+            interval: 300,
+            timeout: 0,
+            lazy: false,
+        }
+    }
+}
+
+/// provider 节点改写配置（override 段）。
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct ProviderOverride {
+    #[serde(alias = "additional-prefix")]
+    pub additional_prefix: Option<String>,
+    #[serde(alias = "additional-suffix")]
+    pub additional_suffix: Option<String>,
+    /// override-expr 表达式列表（作用于节点 YAML 后再反序列化）。
+    #[serde(alias = "override-expr", default, deserialize_with = "de_string_or_vec")]
+    pub override_expr: Vec<String>,
+    /// 给 provider 全部节点设置前置代理（dialer-proxy）。
+    #[serde(alias = "dialer-proxy")]
+    pub dialer_proxy: Option<String>,
+}
+
 /// 规则类型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RuleKind {
@@ -993,11 +1464,19 @@ pub enum RuleKind {
     DstPort,
     /// 入站端口（IN-PORT）。
     InPort,
+    /// 源端口（SRC-PORT）。
+    SrcPort,
     SrcIpCidr,
+    /// 网络类型（NETWORK,TCP/UDP）。
+    Network,
     /// 进程名（PROCESS-NAME，连接元数据带 process 时才命中）。
     ProcessName,
     /// 进程路径（PROCESS-PATH）。
     ProcessPath,
+    /// 进程名正则（PROCESS-NAME-REGEX，对 basename 匹配）。
+    ProcessNameRegex,
+    /// 进程路径正则（PROCESS-PATH-REGEX，对完整路径匹配）。
+    ProcessPathRegex,
     /// 逻辑与：AND,((规则1),(规则2)),TARGET。
     And,
     /// 逻辑或：OR,((规则1),(规则2)),TARGET。
@@ -1019,8 +1498,11 @@ pub struct Rule {
     pub target: String,
     /// 解析好的 IP-CIDR 网段（IpCidr 规则使用）。
     pub cidr: Option<Cidr>,
-    /// 目标端口（DstPort 规则使用）。
+    /// 目标端口（DstPort 规则使用；单端口时与 ports 同步，兼容旧字段）。
     pub port: Option<u16>,
+    /// 端口区间列表（DstPort/InPort/SrcPort 使用）：payload 支持
+    /// 斜杠多端口 `443/3478/5349`、连字符区间 `8000-9000` 及两者混合。
+    pub ports: Vec<(u16, u16)>,
     /// 源 IP 网段（SrcIpCidr 规则使用）。
     pub src_cidr: Option<Cidr>,
     /// 逻辑规则（AND/OR/NOT）的子规则。
@@ -1033,8 +1515,15 @@ impl Rule {
             RuleKind::IpCidr => payload.parse::<Cidr>().ok(),
             _ => None,
         };
-        let port = match kind {
-            RuleKind::DstPort | RuleKind::InPort => payload.parse::<u16>().ok(),
+        let ports = match kind {
+            RuleKind::DstPort | RuleKind::InPort | RuleKind::SrcPort => {
+                parse_port_ranges(&payload)
+            }
+            _ => Vec::new(),
+        };
+        // 旧 port 字段兼容：仅单端口时填充，多端口/区间时为 None（以 ports 为准）。
+        let port = match ports.as_slice() {
+            [(lo, hi)] if lo == hi => Some(*lo),
             _ => None,
         };
         let sub_rules = match kind {
@@ -1051,10 +1540,46 @@ impl Rule {
             target,
             cidr,
             port,
+            ports,
             src_cidr,
             sub_rules,
         }
     }
+
+    /// 端口是否命中本规则的端口区间（ports 为空时回退旧 port 字段，
+    /// 兼容手工构造的 Rule）。
+    pub fn port_matches(&self, port: u16) -> bool {
+        if self.ports.is_empty() {
+            return self.port == Some(port);
+        }
+        self.ports.iter().any(|(lo, hi)| *lo <= port && port <= *hi)
+    }
+}
+
+/// 解析端口 payload 为区间列表：`443`、`443/3478/5349`、`8000-9000`、
+/// `443/8000-9000` 均可。逗号在逻辑规则里已被切分，故只认斜杠与连字符。
+/// 无法解析的片段跳过；区间写反（9000-8000）自动纠正。
+fn parse_port_ranges(payload: &str) -> Vec<(u16, u16)> {
+    payload
+        .split('/')
+        .filter_map(|part| {
+            let part = part.trim();
+            if part.is_empty() {
+                return None;
+            }
+            match part.split_once('-') {
+                Some((lo, hi)) => {
+                    let lo: u16 = lo.trim().parse().ok()?;
+                    let hi: u16 = hi.trim().parse().ok()?;
+                    Some((lo.min(hi), lo.max(hi)))
+                }
+                None => {
+                    let p: u16 = part.parse().ok()?;
+                    Some((p, p))
+                }
+            }
+        })
+        .collect()
 }
 
 /// 按顶层逗号切分（括号内的逗号不切），供逻辑规则解析使用。
@@ -1128,9 +1653,13 @@ impl FromStr for Rule {
             "GEOSITE" => RuleKind::GeoSite,
             "DST-PORT" => RuleKind::DstPort,
             "IN-PORT" => RuleKind::InPort,
+            "SRC-PORT" => RuleKind::SrcPort,
             "SRC-IP-CIDR" => RuleKind::SrcIpCidr,
+            "NETWORK" => RuleKind::Network,
             "PROCESS-NAME" => RuleKind::ProcessName,
             "PROCESS-PATH" => RuleKind::ProcessPath,
+            "PROCESS-NAME-REGEX" => RuleKind::ProcessNameRegex,
+            "PROCESS-PATH-REGEX" => RuleKind::ProcessPathRegex,
             "AND" => RuleKind::And,
             "OR" => RuleKind::Or,
             "NOT" => RuleKind::Not,
@@ -1235,6 +1764,10 @@ pub async fn resolve_host(host: &str) -> anyhow::Result<IpAddr> {
     if let Ok(ip) = host.parse::<IpAddr>() {
         return Ok(ip);
     }
+    // proxy-server-nameserver：节点域名优先经配置的上游（可带 #组名）解析。
+    if let Some(ip) = Box::pin(crate::dns::resolve_via_proxy_ns(host)).await {
+        return Ok(ip);
+    }
     let addrs = tokio::net::lookup_host((host, 0))
         .await
         .map_err(|e| anyhow::anyhow!("resolve {host}: {e}"))?;
@@ -1302,6 +1835,30 @@ sniffer:
         assert_eq!(cfg.sniffer.protocol_for(443), Some("TLS"));
         assert!(cfg.sniffer.sniff.get("HTTP").unwrap().contains(80) == false);
         assert!(!cfg.sniffer.sniff.get("QUIC").unwrap().contains(443));
+    }
+
+    #[test]
+    fn sniffer_protocol_priority_tls_over_http_quic_no_shadow() {
+        // HTTP 范围含 8443 与 TLS 8443 重叠；QUIC 先写且覆盖 443/8443/8080。
+        let text = r#"
+sniffer:
+  enable: true
+  sniff:
+    QUIC: [443, 8443, 8080]
+    HTTP:
+      ports: [80, "8080-8880"]
+    TLS:
+      ports: [443, 8443]
+"#;
+        let cfg = Config::from_str(text).unwrap();
+        assert_eq!(cfg.sniffer.protocol_for(8443), Some("TLS"));
+        assert_eq!(cfg.sniffer.protocol_for(443), Some("TLS"));
+        assert_eq!(cfg.sniffer.protocol_for(8080), Some("HTTP"));
+        assert_eq!(cfg.sniffer.protocol_for(80), Some("HTTP"));
+        // 只有 QUIC 的端口不嗅探。
+        let text = "sniffer:\n  enable: true\n  sniff:\n    QUIC: [443]\n";
+        let cfg = Config::from_str(text).unwrap();
+        assert_eq!(cfg.sniffer.protocol_for(443), None);
     }
 
     #[test]
@@ -1382,24 +1939,108 @@ proxies:
     }
 
     #[test]
-    fn include_all_expands_proxies() {
+    fn group_include_all_and_pipe_exclude_type_parsed() {
+        // 成员展开在 Core 侧做（需含 provider 节点），配置层只解析字段。
         let text = r#"
 proxies:
   - { name: NodeA, type: ss, server: 1.2.3.4, port: 8388, cipher: aes-256-gcm, password: p }
-  - { name: NodeB, type: vmess, server: 1.2.3.4, port: 443, uuid: 2d30816d-c036-4786-a4f4-165a03c47b6b }
-  - { name: DNS_Hijack, type: dns }
 proxy-groups:
-  - { name: 国外代理, type: select, "include-all": true, "exclude-type": [dns] }
+  - { name: 国外代理, type: select, "include-all": true, "exclude-type": "dns|direct", icon: "https://example.com/i.png", use: [sub1], filter: "Node", "exclude-filter": "B" }
+proxy-providers:
+  sub1:
+    type: http
+    url: https://example.com/sub.yaml
+    interval: 3600
+    proxy: 国外代理
+    health-check: { enable: true, url: http://www.gstatic.com/generate_204, interval: 300 }
+    override:
+      additional-prefix: "[sub] "
+      dialer-proxy: NodeA
+      override-expr:
+        - '.udp = true'
+profile:
+  store-selected: true
+  store-fake-ip: true
+hosts:
+  example.com: 1.2.3.4
+  multi.example.com: [5.6.7.8, 9.10.11.12]
+tun:
+  enable: true
+  mtu: 9000
+  device: dance0
+  dns-hijack: [any:53]
+  auto-route: true
+  strict-route: true
+tproxy-port: 7893
+find-process-mode: strict
+unified-delay: true
+external-ui: ui
+geo-auto-update: true
+geox-url:
+  geoip: https://example.com/geoip.dat
+listeners:
+  - { name: in1, type: socks, port: 7891 }
 "#;
         let cfg = Config::from_str(text).unwrap();
-        match &cfg.proxy_groups[0] {
-            ProxyGroup::Select { proxies, .. } => {
-                assert!(proxies.contains(&"NodeA".to_string()));
-                assert!(proxies.contains(&"NodeB".to_string()));
-                assert!(!proxies.contains(&"DNS_Hijack".to_string()));
+        let g = &cfg.proxy_groups[0];
+        assert!(g.include_all());
+        assert!(g.include_all_proxies() && g.include_all_providers());
+        assert_eq!(g.exclude_type(), ["dns", "direct"]);
+        assert_eq!(g.icon(), Some("https://example.com/i.png"));
+        assert_eq!(g.use_providers(), ["sub1"]);
+        assert_eq!(g.filter(), Some("Node"));
+        assert_eq!(g.exclude_filter(), Some("B"));
+        let pp = cfg.proxy_providers.get("sub1").unwrap();
+        assert_eq!(pp.kind, "http");
+        assert_eq!(pp.interval, 3600);
+        assert_eq!(pp.proxy.as_deref(), Some("国外代理"));
+        assert!(pp.health_check.as_ref().unwrap().enable);
+        let ov = pp.override_.as_ref().unwrap();
+        assert_eq!(ov.additional_prefix.as_deref(), Some("[sub] "));
+        assert_eq!(ov.dialer_proxy.as_deref(), Some("NodeA"));
+        assert_eq!(ov.override_expr, [".udp = true"]);
+        assert!(cfg.profile.store_selected && cfg.profile.store_fake_ip);
+        assert_eq!(cfg.hosts.get("example.com").unwrap(), &vec!["1.2.3.4".to_string()]);
+        assert_eq!(cfg.hosts.get("multi.example.com").unwrap().len(), 2);
+        let tun = cfg.tun.as_ref().unwrap();
+        assert_eq!(tun.mtu, Some(9000));
+        assert_eq!(tun.device.as_deref(), Some("dance0"));
+        assert_eq!(tun.dns_hijack, ["any:53"]);
+        assert!(tun.auto_route && tun.strict_route);
+        assert_eq!(cfg.tproxy_port, 7893);
+        assert_eq!(cfg.find_process_mode.as_deref(), Some("strict"));
+        assert!(cfg.unified_delay && cfg.geo_auto_update);
+        assert_eq!(cfg.listeners.len(), 1);
+    }
+
+    #[test]
+    fn cns_and_dialer_proxy_parsed() {
+        let text = r#"
+proxies:
+  - { name: front, type: ss, server: 1.2.3.4, port: 8388, cipher: aes-256-gcm, password: p }
+  - name: cns1
+    type: cns
+    server: 5.6.7.8
+    port: 443
+    password: pw
+    udp: true
+    servername: front.example.com
+    headers:
+      Host: front.example.com
+    dialer-proxy: front
+"#;
+        let cfg = Config::from_str(text).unwrap();
+        match &cfg.proxies[1] {
+            Proxy::Cns { key, flag, headers, servername, .. } => {
+                assert_eq!(key, "Meng");
+                assert_eq!(flag, "httpUDP");
+                assert_eq!(headers.get("Host").map(|s| s.as_str()), Some("front.example.com"));
+                assert_eq!(servername.as_deref(), Some("front.example.com"));
             }
-            other => panic!("expected Select, got {other:?}"),
+            other => panic!("expected Cns, got {other:?}"),
         }
+        assert_eq!(cfg.proxies[1].type_name(), "cns");
+        assert_eq!(cfg.dialer_proxies.get("cns1").map(|s| s.as_str()), Some("front"));
     }
 
     #[test]
