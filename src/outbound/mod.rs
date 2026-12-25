@@ -1,19 +1,27 @@
 //! 出站协议模块：负责按选中的节点连接到目标，返回可转发的字节流。
 
+pub mod anytls;
 pub mod cns;
 pub mod crypto;
 pub mod direct;
+pub mod hysteria;
 pub mod hysteria2;
 pub mod tuic;
 pub mod http;
+pub mod mieru;
+pub mod shadowtls;
 pub mod shadowsocks;
+pub mod snell;
+pub mod ssh;
 pub mod socks5;
 pub mod ss2022;
 pub mod tls;
+pub mod transport;
 pub mod trojan;
 pub mod vless;
 pub mod vmess;
 pub mod wireguard;
+pub mod xhttp;
 
 use std::io;
 use std::net::IpAddr;
@@ -23,40 +31,401 @@ use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 
-use crate::config::{PluginOpts, Proxy};
+use crate::config::{PluginOpts, Proxy, RealityOpts, ShadowTlsOpts, XhttpOpts};
+use transport::{TransportKind, TransportOpts};
 
-/// 校验 ss plugin 配置并转成出站参数。仅支持 v2ray-plugin websocket、mux:false。
+/// 校验 ss plugin 配置并转成出站参数：v2ray-plugin websocket（mux 走 mux.cool）
+/// 与 shadow-tls v1/v2/v3。
 pub fn ss_plugin(
     plugin: &Option<String>,
     opts: &Option<PluginOpts>,
     server: &str,
 ) -> anyhow::Result<Option<shadowsocks::SsPlugin>> {
+    ss_plugin_fp(plugin, opts, server, None)
+}
+
+pub fn ss_plugin_fp(
+    plugin: &Option<String>,
+    opts: &Option<PluginOpts>,
+    server: &str,
+    node_fingerprint: Option<&str>,
+) -> anyhow::Result<Option<shadowsocks::SsPlugin>> {
     let Some(name) = plugin.as_deref().map(str::trim).filter(|v| !v.is_empty()) else {
         return Ok(None);
     };
-    if !name.eq_ignore_ascii_case("v2ray-plugin") {
-        anyhow::bail!("unsupported ss plugin: {name} (only v2ray-plugin websocket)");
-    }
     let opts = opts.clone().unwrap_or_default();
+    if name.eq_ignore_ascii_case("shadow-tls") || name.eq_ignore_ascii_case("shadowtls") {
+        let params = shadowtls::ShadowTlsParams {
+            version: opts.version.unwrap_or(3),
+            password: opts.password.clone().unwrap_or_default(),
+            host: opts
+                .host
+                .clone()
+                .filter(|v| !v.trim().is_empty())
+                .unwrap_or_else(|| server.to_string()),
+            alpn: opts.alpn.clone(),
+            skip_cert_verify: opts.skip_cert_verify,
+            strict_mode: opts.strict_mode,
+            client_fingerprint: opts
+                .client_fingerprint
+                .clone()
+                .or_else(|| node_fingerprint.map(str::to_string)),
+        };
+        params.validate()?;
+        return Ok(Some(shadowsocks::SsPlugin::ShadowTls(params)));
+    }
+    if !name.eq_ignore_ascii_case("v2ray-plugin") {
+        anyhow::bail!("unsupported ss plugin: {name} (only v2ray-plugin websocket / shadow-tls)");
+    }
     let mode = opts.mode.as_deref().unwrap_or("websocket");
     if !mode.eq_ignore_ascii_case("websocket") {
         anyhow::bail!("unsupported v2ray-plugin mode: {mode} (only websocket)");
     }
-    if opts.mux {
-        anyhow::bail!("v2ray-plugin mux:true is not supported (set mux: false)");
-    }
-    Ok(Some(shadowsocks::SsPlugin {
+    Ok(Some(shadowsocks::SsPlugin::V2ray {
         host: opts
             .host
+            .clone()
             .filter(|v| !v.trim().is_empty())
             .unwrap_or_else(|| server.to_string()),
         path: opts
             .path
+            .clone()
             .filter(|v| !v.trim().is_empty())
             .unwrap_or_else(|| "/".to_string()),
         tls: opts.tls,
         skip_cert_verify: opts.skip_cert_verify,
+        mux: opts.mux,
+        headers: opts.headers.clone(),
+        http_upgrade: opts.v2ray_http_upgrade,
+        http_upgrade_fast_open: opts.v2ray_http_upgrade_fast_open,
     }))
+}
+
+/// 传输安全层参数（XHTTP 拨号与 ShadowTLS 包装共用）。
+#[derive(Clone, Default)]
+pub struct Security {
+    pub tls: bool,
+    pub skip_cert_verify: bool,
+    pub sni: String,
+    pub alpn: Vec<String>,
+    pub client_fingerprint: Option<String>,
+    pub reality_opts: Option<RealityOpts>,
+    pub shadow_tls_opts: Option<ShadowTlsOpts>,
+}
+
+impl Security {
+    pub fn shadow_enabled(&self) -> bool {
+        self.shadow_tls_opts
+            .as_ref()
+            .map(|o| o.enabled())
+            .unwrap_or(false)
+    }
+    pub fn hint(&self) -> xhttp::AutoHint {
+        if self.reality_opts.is_some() {
+            xhttp::AutoHint::Reality
+        } else if self.tls || self.shadow_enabled() {
+            xhttp::AutoHint::Tls
+        } else {
+            xhttp::AutoHint::Plain
+        }
+    }
+}
+
+/// 在 base 流上按 Security 叠加 ShadowTLS 或 TLS，返回流与 HTTP 版本。
+/// ShadowTLS 启用时替代 TLS 层（内层 HTTP 版本按 alpn 配置推断）。
+pub async fn apply_security(
+    base: meta_protocol::BoxStream,
+    security: &Security,
+) -> anyhow::Result<(meta_protocol::BoxStream, xhttp::HttpVer)> {
+    if security.shadow_enabled() {
+        if security.reality_opts.is_some() {
+            anyhow::bail!("shadow-tls-opts cannot be combined with reality-opts");
+        }
+        let stream = shadowtls::wrap(
+            base,
+            security.shadow_tls_opts.as_ref().unwrap(),
+            &security.sni,
+            security.client_fingerprint.as_deref(),
+        )
+        .await?;
+        let ver = if security.alpn.iter().any(|a| a == "h2")
+            && !security.alpn.iter().any(|a| a == "http/1.1")
+        {
+            xhttp::HttpVer::Http2
+        } else {
+            xhttp::HttpVer::Http1
+        };
+        return Ok((stream, ver));
+    }
+    if security.reality_opts.is_some() || security.client_fingerprint.is_some() {
+        if !security.tls && security.reality_opts.is_none() {
+            // 仅指纹但未开 TLS：按明文处理。
+            return Ok((base, xhttp::HttpVer::Http1));
+        }
+        let alpn: Vec<String> = if security.alpn.is_empty() {
+            vec!["h2".to_string(), "http/1.1".to_string()]
+        } else {
+            security.alpn.clone()
+        };
+        if alpn.iter().all(|a| a == "h3") {
+            anyhow::bail!("xhttp over HTTP/3 (alpn h3) is not supported");
+        }
+        let fingerprint = match security
+            .client_fingerprint
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            Some(fp) => meta_protocol::tls::TlsFingerprint::parse(fp)?,
+            None => meta_protocol::tls::TlsFingerprint::Chrome,
+        };
+        let config = meta_protocol::tls::TlsConnectConfig {
+            server_name: security.sni.clone(),
+            alpn,
+            verify_cert: !security.skip_cert_verify,
+            fingerprint,
+            reality: security.reality_opts.as_ref().map(|ro| meta_config::Reality {
+                public_key: ro.public_key.clone(),
+                short_id: ro.short_id.clone().unwrap_or_default(),
+            }),
+        };
+        let clock = std::sync::Arc::new(meta_protocol::tls::Clock::default());
+        let (stream, info) = meta_protocol::tls::SecureConnector::new(clock)
+            .connect_with_info(base, &config)
+            .await?;
+        let ver = if info.alpn.as_deref() == Some("h2") {
+            xhttp::HttpVer::Http2
+        } else {
+            xhttp::HttpVer::Http1
+        };
+        return Ok((stream, ver));
+    }
+    if security.tls {
+        let alpn: Vec<String> = if security.alpn.is_empty() {
+            vec!["h2".to_string(), "http/1.1".to_string()]
+        } else {
+            security.alpn.clone()
+        };
+        if alpn.iter().all(|a| a == "h3") {
+            anyhow::bail!("xhttp over HTTP/3 (alpn h3) is not supported");
+        }
+        let (stream, negotiated) =
+            tls::connect_any_alpn(base, &security.sni, security.skip_cert_verify, &alpn, false)
+                .await?;
+        let ver = if negotiated.as_deref() == Some("h2") {
+            xhttp::HttpVer::Http2
+        } else {
+            xhttp::HttpVer::Http1
+        };
+        return Ok((Box::new(stream), ver));
+    }
+    Ok((base, xhttp::HttpVer::Http1))
+}
+
+/// 构造 XHTTP 拨号函数（每次调用新拨 TCP 并叠加安全层）。
+pub fn make_dial(server: &str, port: u16, security: &Security) -> xhttp::DialFn {
+    let server = server.to_string();
+    let security = security.clone();
+    std::sync::Arc::new(move || {
+        let server = server.clone();
+        let security = security.clone();
+        Box::pin(async move {
+            let tcp = TcpStream::connect((server.as_str(), port)).await?;
+            apply_security(Box::new(tcp), &security).await
+        })
+    })
+}
+
+/// 由节点参数 + xhttp-opts 构造上行/下行腿与 auto 模式提示。
+pub fn xhttp_legs(
+    server: &str,
+    port: u16,
+    opts: &XhttpOpts,
+    security: &Security,
+) -> (xhttp::Leg, Option<xhttp::Leg>, xhttp::AutoHint) {
+    let host = opts
+        .host
+        .clone()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| {
+            if security.sni.is_empty() {
+                server.to_string()
+            } else {
+                security.sni.clone()
+            }
+        });
+    let scheme = if security.tls || security.reality_opts.is_some() || security.shadow_enabled() {
+        "https"
+    } else {
+        "http"
+    }
+    .to_string();
+    let pool_key = opts.reuse_settings.as_ref().map(|_| {
+        format!(
+            "{server}:{port}|{host}|{}|{}|{:?}",
+            opts.path.as_deref().unwrap_or("/"),
+            security.sni,
+            security.alpn
+        )
+    });
+    let up = xhttp::Leg {
+        dial: make_dial(server, port, security),
+        opts: opts.clone(),
+        host: host.clone(),
+        scheme: scheme.clone(),
+        pool_key: pool_key.clone(),
+    };
+    let download = opts.download_settings.as_ref().map(|ds| {
+        let mut dopts = opts.clone();
+        dopts.download_settings = None;
+        if let Some(p) = &ds.path {
+            dopts.path = Some(p.clone());
+        }
+        if let Some(h) = &ds.host {
+            dopts.host = Some(h.clone());
+        }
+        if !ds.headers.is_empty() {
+            dopts.headers = ds.headers.clone();
+        }
+        if let Some(nested) = &ds.xhttp_opts {
+            if nested.path.is_some() {
+                dopts.path = nested.path.clone();
+            }
+            if nested.host.is_some() {
+                dopts.host = nested.host.clone();
+            }
+            if !nested.headers.is_empty() {
+                dopts.headers = nested.headers.clone();
+            }
+        }
+        if ds.reuse_settings.is_some() {
+            dopts.reuse_settings = ds.reuse_settings.clone();
+        }
+        let mut dsec = security.clone();
+        if let Some(t) = ds.tls {
+            dsec.tls = t;
+        }
+        if let Some(v) = ds.skip_cert_verify {
+            dsec.skip_cert_verify = v;
+        }
+        if let Some(s) = ds.sni.clone().or_else(|| ds.servername.clone()) {
+            dsec.sni = s;
+        }
+        if let Some(a) = &ds.alpn {
+            dsec.alpn = a.clone();
+        }
+        if ds.client_fingerprint.is_some() {
+            dsec.client_fingerprint = ds.client_fingerprint.clone();
+        }
+        if ds.reality_opts.is_some() {
+            dsec.reality_opts = ds.reality_opts.clone();
+        }
+        let dserver = ds.server.clone().unwrap_or_else(|| server.to_string());
+        let dport = ds.port.unwrap_or(port);
+        let dhost = dopts
+            .host
+            .clone()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| {
+                if dsec.sni.is_empty() {
+                    dserver.clone()
+                } else {
+                    dsec.sni.clone()
+                }
+            });
+        let dpool = dopts.reuse_settings.as_ref().map(|_| {
+            format!(
+                "{dserver}:{dport}|{dhost}|{}|{}|{:?}",
+                dopts.path.as_deref().unwrap_or("/"),
+                dsec.sni,
+                dsec.alpn
+            )
+        });
+        xhttp::Leg {
+            dial: make_dial(&dserver, dport, &dsec),
+            opts: dopts,
+            host: dhost,
+            scheme: if dsec.tls || dsec.reality_opts.is_some() || dsec.shadow_enabled() {
+                "https".to_string()
+            } else {
+                "http".to_string()
+            },
+            pool_key: dpool,
+        }
+    });
+    (up, download, security.hint())
+}
+
+/// 从 Proxy::Anytls 构造节点参数。
+pub fn anytls_node(proxy: &Proxy) -> Option<anytls::AnytlsNode> {
+    match proxy {
+        Proxy::Anytls {
+            server,
+            port,
+            password,
+            sni,
+            servername,
+            skip_cert_verify,
+            alpn,
+            client_fingerprint,
+            idle_session_check_interval,
+            idle_session_timeout,
+            min_idle_session,
+            disable_reuse,
+            client_metadata,
+            shadow_tls_opts,
+            ..
+        } => Some(anytls::AnytlsNode {
+            server: server.clone(),
+            port: *port,
+            password: password.clone(),
+            sni: sni
+                .clone()
+                .filter(|v| !v.trim().is_empty())
+                .or_else(|| servername.clone()),
+            skip_cert_verify: *skip_cert_verify,
+            alpn: alpn.clone(),
+            client_fingerprint: client_fingerprint.clone(),
+            idle_check_secs: anytls::clamp_idle(*idle_session_check_interval, 30),
+            idle_timeout_secs: anytls::clamp_idle(*idle_session_timeout, 30),
+            min_idle_session: min_idle_session.unwrap_or(0),
+            disable_reuse: *disable_reuse,
+            client_metadata: client_metadata.clone(),
+            shadow_tls_opts: shadow_tls_opts.clone(),
+        }),
+        _ => None,
+    }
+}
+
+/// 从 Proxy::Shadowtls 构造包装参数。
+pub fn shadowtls_params(proxy: &Proxy) -> Option<shadowtls::ShadowTlsParams> {
+    match proxy {
+        Proxy::Shadowtls {
+            server,
+            password,
+            version,
+            sni,
+            host,
+            skip_cert_verify,
+            alpn,
+            strict_mode,
+            client_fingerprint,
+            ..
+        } => Some(shadowtls::ShadowTlsParams {
+            version: version.unwrap_or(3),
+            password: password.clone(),
+            host: host
+                .clone()
+                .filter(|v| !v.trim().is_empty())
+                .or_else(|| sni.clone().filter(|v| !v.trim().is_empty()))
+                .unwrap_or_else(|| server.clone()),
+            alpn: alpn.clone(),
+            skip_cert_verify: *skip_cert_verify,
+            strict_mode: *strict_mode,
+            client_fingerprint: client_fingerprint.clone(),
+        }),
+        _ => None,
+    }
 }
 
 /// 目标地址（可能是域名或 IP）。
@@ -218,6 +587,7 @@ fn vless_meta_config(proxy: &Proxy) -> anyhow::Result<meta_config::Proxy> {
         reality_opts,
         network,
         ws_opts,
+        ..
     } = proxy
     else {
         anyhow::bail!("expected VLESS proxy");
@@ -267,6 +637,29 @@ fn vless_meta_config(proxy: &Proxy) -> anyhow::Result<meta_config::Proxy> {
             "ws-opts".into(),
             serde_yaml::to_value(w.to_meta()).unwrap_or(serde_yaml::Value::Null),
         );
+    }
+    if let Proxy::Vless { grpc_opts, .. } = proxy {
+        if let Some(g) = grpc_opts {
+            let meta = g.to_meta();
+            let mut m = serde_yaml::Mapping::new();
+            m.insert("grpc-service-name".into(), meta.grpc_service_name.into());
+            if !meta.grpc_user_agent.is_empty() {
+                m.insert("grpc-user-agent".into(), meta.grpc_user_agent.into());
+            }
+            if meta.ping_interval > 0 {
+                m.insert("ping-interval".into(), meta.ping_interval.into());
+            }
+            if meta.max_connections > 0 {
+                m.insert("max-connections".into(), (meta.max_connections as u64).into());
+            }
+            if meta.min_streams > 0 {
+                m.insert("min-streams".into(), (meta.min_streams as u64).into());
+            }
+            if meta.max_streams > 0 {
+                m.insert("max-streams".into(), (meta.max_streams as u64).into());
+            }
+            doc.insert("grpc-opts".into(), serde_yaml::Value::Mapping(m));
+        }
     }
     Ok(serde_yaml::from_value(serde_yaml::Value::Mapping(doc))?)
 }
@@ -417,6 +810,511 @@ fn server_target(proxy: &Proxy) -> anyhow::Result<Target> {
         .ok_or_else(|| anyhow::anyhow!("relay hop {} has no server address", proxy.name()))
 }
 
+
+/// VLESS 节点的 Security + xhttp-opts（network=xhttp 时）。
+pub fn vless_xhttp(proxy: &Proxy) -> Option<(Security, XhttpOpts)> {
+    match proxy {
+        Proxy::Vless {
+            server,
+            tls,
+            skip_cert_verify,
+            servername,
+            sni,
+            alpn,
+            client_fingerprint,
+            reality_opts,
+            network,
+            xhttp_opts,
+            shadow_tls_opts,
+            ..
+        } if network
+            .as_deref()
+            .map(|n| n.eq_ignore_ascii_case("xhttp"))
+            .unwrap_or(false) =>
+        {
+            Some((
+                Security {
+                    tls: *tls || reality_opts.is_some(),
+                    skip_cert_verify: *skip_cert_verify,
+                    sni: sni
+                        .clone()
+                        .filter(|v| !v.trim().is_empty())
+                        .or_else(|| servername.clone().filter(|v| !v.trim().is_empty()))
+                        .unwrap_or_else(|| server.clone()),
+                    alpn: alpn.clone(),
+                    client_fingerprint: client_fingerprint.clone(),
+                    reality_opts: reality_opts.clone(),
+                    shadow_tls_opts: shadow_tls_opts.clone(),
+                },
+                xhttp_opts.clone().unwrap_or_default(),
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// Trojan 节点的 Security + xhttp-opts（network=xhttp 时）。
+pub fn trojan_xhttp(proxy: &Proxy) -> Option<(Security, XhttpOpts)> {
+    match proxy {
+        Proxy::Trojan {
+            server,
+            sni,
+            servername,
+            skip_cert_verify,
+            network,
+            xhttp_opts,
+            alpn,
+            client_fingerprint,
+            shadow_tls_opts,
+            ..
+        } if network
+            .as_deref()
+            .map(|n| n.eq_ignore_ascii_case("xhttp"))
+            .unwrap_or(false) =>
+        {
+            Some((
+                Security {
+                    tls: true,
+                    skip_cert_verify: *skip_cert_verify,
+                    sni: sni
+                        .clone()
+                        .filter(|v| !v.trim().is_empty())
+                        .or_else(|| servername.clone().filter(|v| !v.trim().is_empty()))
+                        .unwrap_or_else(|| server.clone()),
+                    alpn: alpn.clone(),
+                    client_fingerprint: client_fingerprint.clone(),
+                    reality_opts: None,
+                    shadow_tls_opts: shadow_tls_opts.clone(),
+                },
+                xhttp_opts.clone().unwrap_or_default(),
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// 在已有流上叠加安全层 + XHTTP stream-one。
+async fn xhttp_over_single(
+    via: meta_protocol::BoxStream,
+    security: &Security,
+    opts: &XhttpOpts,
+) -> anyhow::Result<meta_protocol::BoxStream> {
+    let (base, ver) = apply_security(via, security).await?;
+    let leg = xhttp::Leg {
+        dial: xhttp::unused_dial(),
+        opts: opts.clone(),
+        host: opts
+            .host
+            .clone()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| security.sni.clone()),
+        scheme: if security.tls || security.reality_opts.is_some() {
+            "https".to_string()
+        } else {
+            "http".to_string()
+        },
+        pool_key: None,
+    };
+    xhttp::connect_over_single(base, ver, &leg, security.hint()).await
+}
+
+
+
+/// 从 Proxy::Vmess 构造节点参数（TCP/UDP/relay 共用）。
+pub fn vmess_node(proxy: &Proxy) -> Option<vmess::VmessNode> {
+    match proxy {
+        Proxy::Vmess {
+            server,
+            port,
+            uuid,
+            security,
+            tls,
+            skip_cert_verify,
+            network,
+            servername,
+            sni,
+            ws_opts,
+            http_opts,
+            xhttp_opts,
+            h2_opts,
+            grpc_opts,
+            http_upgrade_opts,
+            alpn,
+            client_fingerprint,
+            shadow_tls_opts,
+            ..
+        } => Some(vmess::VmessNode {
+            server: server.clone(),
+            port: *port,
+            uuid: uuid.clone(),
+            security: vmess::VmessSecurity::from_name(security),
+            tls: *tls,
+            skip_cert_verify: *skip_cert_verify,
+            network: network.clone().unwrap_or_else(|| "tcp".to_string()),
+            sni: sni
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .or_else(|| servername.as_deref().map(str::trim).filter(|v| !v.is_empty()))
+                .map(str::to_string),
+            ws_opts: ws_opts.as_ref().map(|o| o.to_meta()).unwrap_or_default(),
+            http_opts: http_opts.clone(),
+            xhttp_opts: xhttp_opts.clone(),
+            h2_opts: h2_opts.clone(),
+            grpc_opts: grpc_opts.clone(),
+            http_upgrade_opts: http_upgrade_opts.clone(),
+            alpn: alpn.clone(),
+            client_fingerprint: client_fingerprint.clone(),
+            shadow_tls_opts: shadow_tls_opts.clone(),
+        }),
+        _ => None,
+    }
+}
+
+/// 节点的传输选项 + 安全层参数（VMess/VLESS/Trojan 共用组装）。
+pub fn proxy_transport(proxy: &Proxy) -> Option<(TransportOpts, Security)> {
+    match proxy {
+        Proxy::Vmess {
+            server,
+            tls,
+            skip_cert_verify,
+            network,
+            servername,
+            sni,
+            ws_opts,
+            h2_opts,
+            grpc_opts,
+            http_upgrade_opts,
+            alpn,
+            client_fingerprint,
+            shadow_tls_opts,
+            ..
+        } => Some((
+            TransportOpts {
+                kind: TransportKind::parse(network.as_deref()).ok(),
+                ws_opts: ws_opts.clone(),
+                h2_opts: h2_opts.clone(),
+                grpc_opts: grpc_opts.clone(),
+                http_upgrade_opts: http_upgrade_opts.clone(),
+            },
+            Security {
+                tls: *tls,
+                skip_cert_verify: *skip_cert_verify,
+                sni: sni
+                    .clone()
+                    .filter(|v| !v.trim().is_empty())
+                    .or_else(|| servername.clone().filter(|v| !v.trim().is_empty()))
+                    .unwrap_or_else(|| server.clone()),
+                alpn: alpn.clone(),
+                client_fingerprint: client_fingerprint.clone(),
+                reality_opts: None,
+                shadow_tls_opts: shadow_tls_opts.clone(),
+            },
+        )),
+        Proxy::Vless {
+            server,
+            tls,
+            skip_cert_verify,
+            servername,
+            sni,
+            alpn,
+            client_fingerprint,
+            reality_opts,
+            network,
+            ws_opts,
+            h2_opts,
+            grpc_opts,
+            http_upgrade_opts,
+            shadow_tls_opts,
+            ..
+        } => Some((
+            TransportOpts {
+                kind: TransportKind::parse(network.as_deref()).ok(),
+                ws_opts: ws_opts.clone(),
+                h2_opts: h2_opts.clone(),
+                grpc_opts: grpc_opts.clone(),
+                http_upgrade_opts: http_upgrade_opts.clone(),
+            },
+            Security {
+                tls: *tls || reality_opts.is_some(),
+                skip_cert_verify: *skip_cert_verify,
+                sni: sni
+                    .clone()
+                    .filter(|v| !v.trim().is_empty())
+                    .or_else(|| servername.clone().filter(|v| !v.trim().is_empty()))
+                    .unwrap_or_else(|| server.clone()),
+                alpn: alpn.clone(),
+                client_fingerprint: client_fingerprint.clone(),
+                reality_opts: reality_opts.clone(),
+                shadow_tls_opts: shadow_tls_opts.clone(),
+            },
+        )),
+        Proxy::Trojan {
+            server,
+            sni,
+            servername,
+            skip_cert_verify,
+            network,
+            ws_opts,
+            h2_opts,
+            grpc_opts,
+            http_upgrade_opts,
+            alpn,
+            client_fingerprint,
+            shadow_tls_opts,
+            ..
+        } => Some((
+            TransportOpts {
+                kind: TransportKind::parse(network.as_deref()).ok(),
+                ws_opts: ws_opts.clone(),
+                h2_opts: h2_opts.clone(),
+                grpc_opts: grpc_opts.clone(),
+                http_upgrade_opts: http_upgrade_opts.clone(),
+            },
+            Security {
+                tls: true,
+                skip_cert_verify: *skip_cert_verify,
+                sni: sni
+                    .clone()
+                    .filter(|v| !v.trim().is_empty())
+                    .or_else(|| servername.clone().filter(|v| !v.trim().is_empty()))
+                    .unwrap_or_else(|| server.clone()),
+                alpn: alpn.clone(),
+                client_fingerprint: client_fingerprint.clone(),
+                reality_opts: None,
+                shadow_tls_opts: shadow_tls_opts.clone(),
+            },
+        )),
+        _ => None,
+    }
+}
+
+/// 节点 network 是否为受支持传输（未知 network 在拨号时明确报错而非裸 TCP）。
+pub fn proxy_network_kind(proxy: &Proxy) -> anyhow::Result<Option<TransportKind>> {
+    let network = match proxy {
+        Proxy::Vmess { network, .. } | Proxy::Vless { network, .. } | Proxy::Trojan { network, .. } => {
+            network.as_deref()
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(TransportKind::parse(network)?))
+}
+
+/// 建立到节点的传输流（TCP + 安全层 + 传输层），不含协议握手。
+/// `base` 为 None 时直连拨号（grpc 允许连接池复用）；Some 为 relay 前一跳流。
+pub async fn dial_transport(
+    proxy: &Proxy,
+    base: Option<meta_protocol::BoxStream>,
+) -> anyhow::Result<meta_protocol::BoxStream> {
+    let (server, port) = proxy
+        .server_addr()
+        .ok_or_else(|| anyhow::anyhow!("proxy {} has no server address", proxy.name()))?;
+    let kind = proxy_network_kind(proxy)?
+        .ok_or_else(|| anyhow::anyhow!("proxy {} has no transport layer", proxy.name()))?;
+    if let Proxy::Vless { flow, .. } = proxy {
+        if flow.as_deref().map(|f| !f.trim().is_empty()).unwrap_or(false) && kind != TransportKind::Tcp {
+            anyhow::bail!("vless flow (xtls-rprx-vision) only supports tcp transport");
+        }
+    }
+    // XHTTP 走专用腿拨号（直连）/ 单流 stream-one（relay）。
+    if kind == TransportKind::Xhttp {
+        let (security, opts) = match proxy {
+            Proxy::Vless { .. } => vless_xhttp(proxy),
+            Proxy::Trojan { .. } => trojan_xhttp(proxy),
+            Proxy::Vmess {
+                xhttp_opts, ..
+            } => proxy_transport(proxy).map(|(_, sec)| (sec, xhttp_opts.clone().unwrap_or_default())),
+            _ => None,
+        }
+        .ok_or_else(|| anyhow::anyhow!("xhttp options missing"))?;
+        return match base {
+            None => {
+                let (up, download, hint) = xhttp_legs(&server, port, &opts, &security);
+                xhttp::connect(up, download, hint).await
+            }
+            Some(via) => xhttp_over_single(via, &security, &opts).await,
+        };
+    }
+    let (opts, security) = proxy_transport(proxy).expect("transport proxy");
+    let pooled = base.is_none();
+    let base: meta_protocol::BoxStream = match base {
+        Some(via) => via,
+        None => Box::new(TcpStream::connect((server.as_str(), port)).await?),
+    };
+    // 安全层：ShadowTLS 替代 TLS；Reality/指纹走 BoringSSL 栈；其余 rustls。
+    let (stream, scheme): (meta_protocol::BoxStream, &str) = if security.shadow_enabled() {
+        if security.reality_opts.is_some() {
+            anyhow::bail!("shadow-tls-opts cannot be combined with reality-opts");
+        }
+        let stream = shadowtls::wrap(
+            base,
+            security.shadow_tls_opts.as_ref().unwrap(),
+            &security.sni,
+            security.client_fingerprint.as_deref(),
+        )
+        .await?;
+        (stream, "https")
+    } else if security.tls || security.reality_opts.is_some() {
+        let alpn: Vec<String> = match kind.alpn() {
+            Some(a) => a,
+            None => security.alpn.clone(),
+        };
+        if security.reality_opts.is_some() || security.client_fingerprint.is_some() {
+            let fingerprint = match security
+                .client_fingerprint
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+            {
+                Some(fp) => meta_protocol::tls::TlsFingerprint::parse(fp)?,
+                None => meta_protocol::tls::TlsFingerprint::Chrome,
+            };
+            let config = meta_protocol::tls::TlsConnectConfig {
+                server_name: security.sni.clone(),
+                alpn: if alpn.is_empty() {
+                    vec!["h2".to_string(), "http/1.1".to_string()]
+                } else {
+                    alpn
+                },
+                verify_cert: !security.skip_cert_verify,
+                fingerprint,
+                reality: security.reality_opts.as_ref().map(|ro| meta_config::Reality {
+                    public_key: ro.public_key.clone(),
+                    short_id: ro.short_id.clone().unwrap_or_default(),
+                }),
+            };
+            let clock = std::sync::Arc::new(meta_protocol::tls::Clock::default());
+            let stream = meta_protocol::tls::SecureConnector::new(clock)
+                .connect(base, &config)
+                .await?;
+            (stream, "https")
+        } else {
+            let (stream, negotiated) = tls::connect_any_alpn(
+                base,
+                &security.sni,
+                security.skip_cert_verify,
+                &alpn,
+                false,
+            )
+            .await?;
+            if kind == TransportKind::H2 || kind == TransportKind::Grpc {
+                if let Some(n) = negotiated.as_deref() {
+                    if n != "h2" {
+                        anyhow::bail!(
+                            "{} transport requires ALPN h2, server negotiated {n}",
+                            if kind == TransportKind::H2 { "h2" } else { "grpc" }
+                        );
+                    }
+                }
+            }
+            (Box::new(stream), "https")
+        }
+    } else {
+        (base, "http")
+    };
+    // TCP HTTP 伪装头（network: http 或 vless http-opts）。
+    if kind == TransportKind::HttpMasquerade {
+        let http_opts = match proxy {
+            Proxy::Vless { http_opts, .. } => http_opts.clone(),
+            Proxy::Vmess { http_opts, .. } => http_opts.clone(),
+            _ => None,
+        }
+        .unwrap_or_default();
+        let req = vmess::build_http_masquerade_request(&http_opts, &security.sni);
+        return transport::http_masquerade(stream, req).await;
+    }
+    let authority = match kind {
+        TransportKind::Ws | TransportKind::HttpUpgrade => {
+            if security.sni.contains(':') {
+                security.sni.clone()
+            } else {
+                format!("{}:{}", security.sni, port)
+            }
+        }
+        _ => security.sni.clone(),
+    };
+    let pool_key = if pooled && kind == TransportKind::Grpc {
+        Some(format!(
+            "{}|{server}:{port}|{}|{}|{}|{:?}",
+            proxy.name(),
+            security.sni,
+            security.skip_cert_verify,
+            opts.grpc_opts
+                .as_ref()
+                .map(|g| g.service_name().to_string())
+                .unwrap_or_default(),
+            security.reality_opts.as_ref().map(|r| r.public_key.clone()),
+        ))
+    } else {
+        None
+    };
+    transport::apply(stream, &opts, &authority, scheme, pool_key).await
+}
+
+/// ShadowTLS 独立节点：包装后按内层 cipher 走 SS，或裸流直达后端。
+async fn shadowtls_connect_over(
+    base: meta_protocol::BoxStream,
+    proxy: &Proxy,
+    target: &Target,
+) -> anyhow::Result<OutboundConn> {
+    let params = shadowtls_params(proxy)
+        .ok_or_else(|| anyhow::anyhow!("expected shadowtls proxy"))?;
+    let stream = shadowtls::wrap_params(base, &params).await?;
+    let (cipher, inner_password) = match proxy {
+        Proxy::Shadowtls {
+            cipher,
+            ss_password,
+            inner_password,
+            ..
+        } => (
+            cipher.clone(),
+            ss_password.clone().or_else(|| inner_password.clone()),
+        ),
+        _ => (None, None),
+    };
+    match cipher {
+        Some(cipher) => {
+            let password = inner_password.ok_or_else(|| {
+                anyhow::anyhow!(
+                    "shadowtls with inner ss cipher requires ss-password (or inner-password)"
+                )
+            })?;
+            let (server, port) = proxy.server_addr().unwrap_or_default();
+            if let Some(method) = ss2022::Ss2022Method::from_name(&cipher) {
+                let psk_list = ss2022::decode_master_keys(&password, method.salt_len)?;
+                let master_key = psk_list
+                    .last()
+                    .cloned()
+                    .ok_or_else(|| anyhow::anyhow!("ss2022 empty password"))?;
+                let node = ss2022::Ss2022Node {
+                    server,
+                    port,
+                    method,
+                    master_key,
+                    psk_list,
+                };
+                Ok(OutboundConn::Shadowsocks2022(
+                    ss2022::Ss2022Conn::connect_over(stream, &node, target).await?,
+                ))
+            } else {
+                let cipher_kind = crypto::CipherKind::from_name(&cipher)
+                    .ok_or_else(|| anyhow::anyhow!("unsupported ss cipher: {cipher}"))?;
+                let node = shadowsocks::SsNode {
+                    server,
+                    port,
+                    cipher: cipher_kind,
+                    password,
+                    plugin: None,
+                };
+                Ok(OutboundConn::Shadowsocks(
+                    shadowsocks::SsConn::connect_over(stream, &node, target).await?,
+                ))
+            }
+        }
+        None => Ok(OutboundConn::Plain(ProxyStream::Boxed(stream))),
+    }
+}
+
 /// 在已有流（前一跳隧道）之上建立到 target 的出站连接。
 /// QUIC/UDP 类协议（Hysteria2/TUIC/WireGuard）无法在 TCP 流上叠加，明确报错。
 pub async fn connect_outbound_via(
@@ -458,68 +1356,64 @@ pub async fn connect_outbound_via(
             let stream = http::handshake(via, &node, target).await?;
             Ok(OutboundConn::Plain(ProxyStream::Boxed(stream)))
         }
-        Proxy::Trojan {
-            server,
-            port,
-            password,
-            sni,
-            skip_cert_verify,
-            ..
-        } => {
-            let node = trojan::TrojanNode {
-                server: server.clone(),
-                port: *port,
-                password: password.clone(),
-                sni: sni.clone(),
-                skip_cert_verify: *skip_cert_verify,
-            };
-            Ok(OutboundConn::Plain(trojan::connect_over(via, &node, target).await?))
+        Proxy::Trojan { password, .. } => {
+            let stream = dial_transport(proxy, Some(via)).await?;
+            Ok(OutboundConn::Plain(
+                trojan::handshake(stream, password, target).await?,
+            ))
         }
-        Proxy::Vless {
-            tls,
-            skip_cert_verify,
-            server,
-            reality_opts,
-            flow,
-            client_fingerprint,
-            alpn,
-            servername,
-            ..
-        } => {
-            let advanced = reality_opts.is_some()
-                || flow.is_some()
-                || client_fingerprint.is_some()
-                || !alpn.is_empty()
-                || servername.is_some();
-            if advanced {
+        Proxy::Vless { uuid, flow, .. } => {
+            if flow.as_deref().map(|f| !f.trim().is_empty()).unwrap_or(false) {
+                // XTLS Vision 走 BoringSSL 高级栈（仅 tcp）。
                 return Ok(OutboundConn::Plain(ProxyStream::Meta(
                     connect_vless_meta_over(proxy, target, via).await?,
                 )));
             }
-            let base: meta_protocol::BoxStream = if *tls {
-                Box::new(tls::connect_any(via, server, *skip_cert_verify).await?)
-            } else {
-                via
-            };
+            let stream = dial_transport(proxy, Some(via)).await?;
             let node = vless::VlessNode {
-                server: server.clone(),
+                server: String::new(),
                 port: 0,
-                uuid: match proxy {
-                    Proxy::Vless { uuid, .. } => uuid.clone(),
-                    _ => String::new(),
-                },
-                tls: *tls,
-                skip_cert_verify: *skip_cert_verify,
+                uuid: uuid.clone(),
+                tls: false,
+                skip_cert_verify: false,
             };
-            Ok(OutboundConn::Plain(vless::handshake(base, &node, target).await?))
+            Ok(OutboundConn::Plain(
+                vless::handshake(stream, &node, target).await?,
+            ))
         }
         Proxy::Shadowsocks { .. } | Proxy::Vmess { .. } => {
             connect_encrypted_via(proxy, target, via).await
         }
+        Proxy::Anytls { .. } => {
+            let node = anytls_node(proxy).expect("anytls node");
+            let stream = anytls::connect_over(via, &node, target).await?;
+            Ok(OutboundConn::Plain(ProxyStream::Boxed(stream)))
+        }
+        Proxy::Shadowtls { .. } => shadowtls_connect_over(via, proxy, target).await,
         Proxy::Cns { .. } => {
             let node = cns::node_from_proxy(proxy).expect("cns node");
             let stream = cns::handshake(via, &node, target, false).await?;
             Ok(OutboundConn::Plain(ProxyStream::Boxed(Box::new(stream))))
+        }
+        Proxy::Mieru { .. } => {
+            let node = mieru::node_from_proxy(proxy).expect("mieru node")?;
+            let stream = mieru::connect_over(via, &node, target).await?;
+            Ok(OutboundConn::Plain(ProxyStream::Boxed(stream)))
+        }
+        Proxy::Snell { .. } => {
+            let node = snell::node_from_proxy(proxy).expect("snell node")?;
+            let stream = snell::connect_over(via, &node, target).await?;
+            Ok(OutboundConn::Plain(ProxyStream::Boxed(stream)))
+        }
+        Proxy::Ssh { .. } => {
+            let node = ssh::node_from_proxy(proxy).expect("ssh node")?;
+            let stream = ssh::connect_over(via, &node, target).await?;
+            Ok(OutboundConn::Plain(ProxyStream::Boxed(stream)))
+        }
+        Proxy::Hysteria { name, .. } => {
+            anyhow::bail!(
+                "relay: {name} is UDP/QUIC based and cannot be chained over a TCP stream (use it as the first hop)"
+            )
         }
         Proxy::Hysteria2 { name, .. } | Proxy::Tuic { name, .. } | Proxy::Wireguard { name, .. } => {
             anyhow::bail!(
@@ -547,12 +1441,28 @@ async fn connect_encrypted_via(
             password,
             plugin,
             plugin_opts,
+            shadow_tls_opts,
+            client_fingerprint,
             ..
         } => {
-            if let Some(method) = ss2022::Ss2022Method::from_name(cipher) {
-                if plugin.is_some() {
-                    anyhow::bail!("ss2022 with plugin is not supported");
+            // 通用 shadow-tls-opts 先包装（与 plugin 二选一，同时配置时报错）。
+            let via = match shadow_tls_opts.as_ref().filter(|o| o.enabled()) {
+                Some(opts) => {
+                    if plugin.is_some() {
+                        anyhow::bail!("ss shadow-tls-opts and plugin cannot both be set");
+                    }
+                    shadowtls::wrap(via, opts, server, client_fingerprint.as_deref()).await?
                 }
+                None => via,
+            };
+            if let Some(method) = ss2022::Ss2022Method::from_name(cipher) {
+                let plugin = ss_plugin_fp(
+                    plugin,
+                    plugin_opts,
+                    server,
+                    client_fingerprint.as_deref(),
+                )?;
+                let via = shadowsocks::apply_plugin(via, &plugin, *port).await?;
                 let psk_list = ss2022::decode_master_keys(password, method.salt_len)?;
                 let master_key = psk_list
                     .last()
@@ -576,44 +1486,14 @@ async fn connect_encrypted_via(
                 port: *port,
                 cipher: cipher_kind,
                 password: password.clone(),
-                plugin: ss_plugin(plugin, plugin_opts, server)?,
+                plugin: ss_plugin_fp(plugin, plugin_opts, server, client_fingerprint.as_deref())?,
             };
             Ok(OutboundConn::Shadowsocks(
                 shadowsocks::SsConn::connect_over(via, &node, target).await?,
             ))
         }
-        Proxy::Vmess {
-            server,
-            port,
-            uuid,
-            security,
-            tls,
-            skip_cert_verify,
-            network,
-            servername,
-            sni,
-            ws_opts,
-            http_opts,
-            ..
-        } => {
-            let sni_override = sni
-                .as_deref()
-                .map(str::trim)
-                .filter(|v| !v.is_empty())
-                .or_else(|| servername.as_deref().map(str::trim).filter(|v| !v.is_empty()))
-                .map(str::to_string);
-            let node = vmess::VmessNode {
-                server: server.clone(),
-                port: *port,
-                uuid: uuid.clone(),
-                security: vmess::VmessSecurity::from_name(security),
-                tls: *tls,
-                skip_cert_verify: *skip_cert_verify,
-                network: network.clone().unwrap_or_else(|| "tcp".to_string()),
-                sni: sni_override,
-                ws_opts: ws_opts.as_ref().map(|o| o.to_meta()).unwrap_or_default(),
-                http_opts: http_opts.clone(),
-            };
+        Proxy::Vmess { .. } => {
+            let node = vmess_node(proxy).expect("vmess node");
             Ok(OutboundConn::Vmess(
                 vmess::VmessConn::connect_over(via, &node, target).await?,
             ))
@@ -680,12 +1560,17 @@ pub async fn connect_outbound(proxy: &Proxy, target: &Target) -> anyhow::Result<
             password,
             plugin,
             plugin_opts,
+            shadow_tls_opts,
+            client_fingerprint,
             ..
         } => {
+            if shadow_tls_opts.as_ref().map(|o| o.enabled()).unwrap_or(false)
+                || (ss2022::Ss2022Method::from_name(cipher).is_some() && plugin.is_some())
+            {
+                let tcp = TcpStream::connect((server.as_str(), *port)).await?;
+                return connect_encrypted_via(proxy, target, Box::new(tcp)).await;
+            }
             if let Some(method) = ss2022::Ss2022Method::from_name(cipher) {
-                if plugin.is_some() {
-                    anyhow::bail!("ss2022 with plugin is not supported");
-                }
                 let psk_list = ss2022::decode_master_keys(password, method.salt_len)?;
                 let master_key = psk_list
                     .last()
@@ -709,7 +1594,7 @@ pub async fn connect_outbound(proxy: &Proxy, target: &Target) -> anyhow::Result<
                 port: *port,
                 cipher,
                 password: password.clone(),
-                plugin: ss_plugin(plugin, plugin_opts, server)?,
+                plugin: ss_plugin_fp(plugin, plugin_opts, server, client_fingerprint.as_deref())?,
             };
             Ok(OutboundConn::Shadowsocks(
                 shadowsocks::SsConn::connect(&node, target).await?,
@@ -755,91 +1640,42 @@ pub async fn connect_outbound(proxy: &Proxy, target: &Target) -> anyhow::Result<
                 http::connect(&node, target).await?,
             )))
         }
-        Proxy::Vmess {
-            server,
-            port,
-            uuid,
-            security,
-            tls,
-            skip_cert_verify,
-            network,
-            servername,
-            sni,
-            ws_opts,
-            http_opts,
-            ..
-        } => {
-            let sni_override = sni
-                .as_deref()
-                .map(str::trim)
-                .filter(|v| !v.is_empty())
-                .or_else(|| servername.as_deref().map(str::trim).filter(|v| !v.is_empty()))
-                .map(str::to_string);
-            let node = vmess::VmessNode {
-                server: server.clone(),
-                port: *port,
-                uuid: uuid.clone(),
-                security: vmess::VmessSecurity::from_name(security),
-                tls: *tls,
-                skip_cert_verify: *skip_cert_verify,
-                network: network.clone().unwrap_or_else(|| "tcp".to_string()),
-                sni: sni_override,
-                ws_opts: ws_opts
-                    .as_ref()
-                    .map(|o| o.to_meta())
-                    .unwrap_or_default(),
-                http_opts: http_opts.clone(),
-            };
+        Proxy::Vmess { .. } => {
+            let node = vmess_node(proxy).expect("vmess node");
             Ok(OutboundConn::Vmess(vmess::VmessConn::connect(&node, target).await?))
         }
-        Proxy::Vless {
-            server,
-            port,
-            uuid,
-            tls,
-            skip_cert_verify,
-            flow,
-            servername,
-            alpn,
-            client_fingerprint,
-            reality_opts,
-            ..
-        } => {
-            let advanced = reality_opts.is_some()
-                || flow.is_some()
-                || client_fingerprint.is_some()
-                || !alpn.is_empty()
-                || servername.is_some();
-            if advanced {
+        Proxy::Vless { uuid, flow, .. } => {
+            if flow.as_deref().map(|f| !f.trim().is_empty()).unwrap_or(false) {
                 return Ok(OutboundConn::Plain(ProxyStream::Meta(
                     connect_vless_meta(proxy, target).await?,
                 )));
             }
+            let stream = dial_transport(proxy, None).await?;
             let node = vless::VlessNode {
-                server: server.clone(),
-                port: *port,
+                server: String::new(),
+                port: 0,
                 uuid: uuid.clone(),
-                tls: *tls,
-                skip_cert_verify: *skip_cert_verify,
+                tls: false,
+                skip_cert_verify: false,
             };
-            Ok(OutboundConn::Plain(vless::connect(&node, target).await?))
+            Ok(OutboundConn::Plain(
+                vless::handshake(stream, &node, target).await?,
+            ))
         }
-        Proxy::Trojan {
-            server,
-            port,
-            password,
-            sni,
-            skip_cert_verify,
-            ..
-        } => {
-            let node = trojan::TrojanNode {
-                server: server.clone(),
-                port: *port,
-                password: password.clone(),
-                sni: sni.clone(),
-                skip_cert_verify: *skip_cert_verify,
-            };
-            Ok(OutboundConn::Plain(trojan::connect(&node, target).await?))
+        Proxy::Trojan { password, .. } => {
+            let stream = dial_transport(proxy, None).await?;
+            Ok(OutboundConn::Plain(
+                trojan::handshake(stream, password, target).await?,
+            ))
+        }
+        Proxy::Anytls { .. } => {
+            let node = anytls_node(proxy).expect("anytls node");
+            let stream = anytls::connect(&node, target).await?;
+            Ok(OutboundConn::Plain(ProxyStream::Boxed(stream)))
+        }
+        Proxy::Shadowtls { server, port, .. } => {
+            let tcp = TcpStream::connect((server.as_str(), *port)).await?;
+            shadowtls_connect_over(Box::new(tcp), proxy, target).await
         }
         Proxy::Hysteria2 {
             server,
@@ -869,52 +1705,15 @@ pub async fn connect_outbound(proxy: &Proxy, target: &Target) -> anyhow::Result<
                 hysteria2::connect(&node, target).await?,
             )))
         }
-        Proxy::Tuic {
-            server,
-            port,
-            uuid,
-            password,
-            token,
-            sni,
-            alpn,
-            skip_cert_verify,
-            ..
-        } => {
-            let node = tuic::TuicNode {
-                server: server.clone(),
-                port: *port,
-                uuid: uuid.clone(),
-                password: password.clone(),
-                token: token.clone(),
-                sni: sni.clone(),
-                alpn: alpn.clone(),
-                skip_cert_verify: *skip_cert_verify,
-            };
+        Proxy::Tuic { .. } => {
+            let node = tuic::node_from_proxy(proxy).expect("tuic node");
             Ok(OutboundConn::Plain(ProxyStream::Tuic(
                 tuic::connect(&node, target).await?,
             )))
         }
-        Proxy::Wireguard {
-            server,
-            port,
-            ip,
-            private_key,
-            public_key,
-            preshared_key,
-            reserved,
-            mtu,
-            ..
-        } => {
-            let node = wireguard::build_node(
-                server,
-                *port,
-                ip,
-                private_key,
-                public_key,
-                preshared_key.as_deref(),
-                reserved.as_deref(),
-                *mtu,
-            )?;
+        Proxy::Wireguard { .. } => {
+            let node = wireguard::node_from_proxy(proxy)
+                .expect("wireguard node")?;
             Ok(OutboundConn::Wireguard(
                 wireguard::connect(&node, target).await?,
             ))
@@ -923,6 +1722,26 @@ pub async fn connect_outbound(proxy: &Proxy, target: &Target) -> anyhow::Result<
             let node = cns::node_from_proxy(proxy).expect("cns node");
             let stream = cns::connect(&node, target).await?;
             Ok(OutboundConn::Plain(ProxyStream::Boxed(Box::new(stream))))
+        }
+        Proxy::Mieru { .. } => {
+            let node = mieru::node_from_proxy(proxy).expect("mieru node")?;
+            let stream = mieru::connect(&node, target).await?;
+            Ok(OutboundConn::Plain(ProxyStream::Boxed(stream)))
+        }
+        Proxy::Snell { .. } => {
+            let node = snell::node_from_proxy(proxy).expect("snell node")?;
+            let stream = snell::connect(&node, target).await?;
+            Ok(OutboundConn::Plain(ProxyStream::Boxed(stream)))
+        }
+        Proxy::Ssh { .. } => {
+            let node = ssh::node_from_proxy(proxy).expect("ssh node")?;
+            let stream = ssh::connect(&node, target).await?;
+            Ok(OutboundConn::Plain(ProxyStream::Boxed(stream)))
+        }
+        Proxy::Hysteria { .. } => {
+            let node = hysteria::node_from_proxy(proxy).expect("hysteria node")?;
+            let stream = hysteria::connect(&node, target).await?;
+            Ok(OutboundConn::Plain(ProxyStream::Boxed(stream)))
         }
         Proxy::Unsupported { name, kind } => {
             anyhow::bail!("unsupported proxy protocol: {name} ({kind})")

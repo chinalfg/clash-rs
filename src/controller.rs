@@ -14,6 +14,8 @@ use tokio::sync::watch;
 use crate::core::Core;
 
 /// 启动控制接口，返回后台任务句柄。
+/// 同步 bind 后才返回：App 轮询 /version 判就绪，spawn 返回即已监听，
+/// 不依赖后台任务调度时机；bind 失败直接报错给调用方。
 pub fn spawn(
     addr: &str,
     secret: Option<String>,
@@ -22,15 +24,12 @@ pub fn spawn(
 ) -> anyhow::Result<tokio::task::JoinHandle<()>> {
     let addr = normalize_addr(addr);
     let secret = secret.filter(|s| !s.is_empty());
+    let std_listener = std::net::TcpListener::bind(&addr)
+        .map_err(|e| anyhow::anyhow!("external-controller bind {addr} failed: {e}"))?;
+    std_listener.set_nonblocking(true)?;
+    let listener = TcpListener::from_std(std_listener)?;
+    tracing::info!("external-controller listening on {addr}");
     let handle = tokio::spawn(async move {
-        let listener = match TcpListener::bind(&addr).await {
-            Ok(l) => l,
-            Err(e) => {
-                tracing::error!("external-controller bind {addr} failed: {e:#}");
-                return;
-            }
-        };
-        tracing::info!("external-controller listening on {addr}");
         loop {
             tokio::select! {
                 _ = shutdown.changed() => break,

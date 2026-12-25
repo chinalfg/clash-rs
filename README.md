@@ -2,7 +2,7 @@
 
 一个轻量的纯 Rust 代理内核，兼容 Clash 配置。可以直接在 Linux 上跑命令行，也能嵌进 Android 应用，通过 VpnService 接管整机流量。
 
-当前版本 **0.5.23**，在 Mihomo Proxy 中以 **Dance RS+Smart+钉钉直连** 作为唯一预置内核分发。
+当前版本 **0.5.24**，在 Mihomo Proxy 中以 **Dance RS+Smart+钉钉直连** 作为唯一预置内核分发。
 
 ## 它有什么不一样
 
@@ -20,12 +20,12 @@
 | 模块 | 支持情况 |
 |------|----------|
 | 入站 | mixed 端口（SOCKS5 CONNECT + UDP ASSOCIATE、HTTP CONNECT + 普通 GET/POST 代理）；TUN（Android VpnService fd，smoltcp 用户态 TCP + UDP/DNS）；内置 UDP DNS |
-| 出站 | DIRECT / Shadowsocks(AEAD) / VMess(AEAD) / VLESS / Trojan / SOCKS5 / HTTP / Hysteria2 / TuIC v5 / WireGuard / DNS Hijack |
-| 传输与 TLS | rustls + webpki-roots，`tls` / `sni` / `skip-cert-verify`，VMess / VLESS 支持 TCP、WebSocket 传输，VLESS 配置层兼容 Reality / XTLS Vision 字段 |
+| 出站 | DIRECT / Shadowsocks(AEAD/2022) / VMess(AEAD) / VLESS / Trojan / SOCKS5 / HTTP / AnyTLS / ShadowTLS / Mieru(TCP/UDP) / Snell v1-v5 / SSH / Hysteria v1 / Hysteria2 / TuIC v4+v5 / WireGuard（IPv4/IPv6 隧道） / DNS Hijack |
+| 传输与 TLS | rustls + webpki-roots，`tls` / `sni` / `skip-cert-verify`，VMess / VLESS / Trojan 支持 TCP、WebSocket、HTTP/2（h2-opts）、gRPC Gun（grpc-opts）、HTTP Upgrade（http-upgrade-opts）、XHTTP 传输，VLESS 支持 Reality / XTLS Vision；SS v2ray-plugin 支持 mux.cool 多路 |
 | 代理组 | `select` / `url-test` / `fallback` / `load-balance` / `smart` / `relay` |
 | DNS | fake-ip（198.18.0.0/16 映射与域名还原）、上游转发、fallback、`fake-ip-filter` |
 | 路由 | `DOMAIN` / `DOMAIN-SUFFIX` / `DOMAIN-KEYWORD` / `DOMAIN-REGEX` / `IP-CIDR` / `GEOIP`（maxminddb 精确国家码，含 `!` 取反）/ `GEOSITE` / `DST-PORT` / `SRC-IP-CIDR` / `MATCH` + `REJECT`，支持 rule-providers |
-| UDP 出站中继 | SOCKS5 UDP ASSOCIATE、Shadowsocks AEAD / SS2022、VLESS（Command 2 长度前缀包）、WireGuard；TUN 下 UDP/DNS 同样按规则分流 |
+| UDP 出站中继 | SOCKS5 UDP ASSOCIATE、Shadowsocks AEAD / SS2022、VLESS（Command 2 长度前缀包）、VMess（Command 2 chunk 包）、Trojan UDP ASSOCIATE、TuIC v4/v5 Packet（native 分片 / quic 流）、AnyTLS UoT、Mieru UDP associate、Snell v3+ UDP-over-TCP、Hysteria v1 datagram、WireGuard；TUN 下 UDP/DNS 同样按规则分流 |
 | 控制接口 | `/version`、`/configs`、`/config/warnings`、`/connections`、`/proxies`、`/rules`、`/providers/proxies`、`/traffic`、`/logs`、`/memory`；支持切组、延迟测试、断开连接 |
 | Android | `cargo-ndk` 编出 arm64-v8a / armeabi-v7a / x86_64 的 `libdance_rs.so`，通过 JNI `ClashRs` 类接入 |
 
@@ -160,5 +160,6 @@ UDP 转发按客户端五元组维护上游会话，空闲 60 秒自动回收；
 
 ## 已知边界
 
-- VMess / Trojan / Hysteria2 / TuIC 的 UDP 出站中继暂不支持（分别需要 mux/XUDP 或 QUIC UDP 隧道）；选中这些节点时 UDP 会被丢弃而非回退直连。
+- VMess / Trojan / Hysteria2 / TuIC 的 UDP 出站中继暂不支持（分别需要 mux/XUDP 或 QUIC UDP 隧道）；SSH（direct-tcpip 仅 TCP）、Snell v1/v2 的 UDP 明确报错；选中不支持 UDP 的节点时 UDP 会被丢弃而非回退直连。
+- Hysteria v1 的 `protocol: faketcp` 不支持（需 raw IP socket + iptables，普通应用进程不可用），明确报错；`udp` / `wechat-video` 支持。Snell v6 与 v5 QUIC 模式不支持（v5 按 v4 线格式兼容）。
 - 许可证：GPL-3.0。

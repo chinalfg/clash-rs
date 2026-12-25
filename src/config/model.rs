@@ -499,11 +499,16 @@ pub enum Proxy {
         password: String,
         #[serde(default)]
         udp: bool,
-        /// SIP003 插件名，目前支持 v2ray-plugin（websocket 模式）。
+        /// SIP003 插件名，支持 v2ray-plugin（websocket）与 shadow-tls（v1/v2/v3）。
         #[serde(default)]
         plugin: Option<String>,
         #[serde(alias = "plugin-opts", default)]
         plugin_opts: Option<PluginOpts>,
+        /// 通用 ShadowTLS 包装（mihomo shadow-tls-opts），与 plugin 二选一。
+        #[serde(alias = "shadow-tls-opts", default)]
+        shadow_tls_opts: Option<ShadowTlsOpts>,
+        #[serde(alias = "client-fingerprint", default)]
+        client_fingerprint: Option<String>,
     },
     /// SOCKS5 上游代理。
     #[serde(rename = "socks5")]
@@ -558,6 +563,20 @@ pub enum Proxy {
         ws_opts: Option<WsOpts>,
         #[serde(alias = "http-opts", default)]
         http_opts: Option<HttpOpts>,
+        #[serde(alias = "xhttp-opts", default)]
+        xhttp_opts: Option<XhttpOpts>,
+        #[serde(alias = "h2-opts", default)]
+        h2_opts: Option<H2Opts>,
+        #[serde(alias = "grpc-opts", default)]
+        grpc_opts: Option<GrpcOpts>,
+        #[serde(alias = "http-upgrade-opts", default)]
+        http_upgrade_opts: Option<HttpUpgradeOpts>,
+        #[serde(default)]
+        alpn: Vec<String>,
+        #[serde(alias = "client-fingerprint", default)]
+        client_fingerprint: Option<String>,
+        #[serde(alias = "shadow-tls-opts", default)]
+        shadow_tls_opts: Option<ShadowTlsOpts>,
     },
     /// VLESS（支持 TLS / Reality / XTLS Vision / 浏览器指纹）。
     #[serde(rename = "vless")]
@@ -584,13 +603,25 @@ pub enum Proxy {
         client_fingerprint: Option<String>,
         #[serde(alias = "reality-opts", default)]
         reality_opts: Option<RealityOpts>,
-        /// 传输方式（tcp / ws / grpc）。
+        /// 传输方式（tcp / ws / grpc / h2 / httpupgrade / xhttp）。
         #[serde(default)]
         network: Option<String>,
         #[serde(alias = "ws-opts", default)]
         ws_opts: Option<WsOpts>,
+        #[serde(alias = "http-opts", default)]
+        http_opts: Option<HttpOpts>,
+        #[serde(alias = "h2-opts", default)]
+        h2_opts: Option<H2Opts>,
+        #[serde(alias = "grpc-opts", default)]
+        grpc_opts: Option<GrpcOpts>,
+        #[serde(alias = "http-upgrade-opts", default)]
+        http_upgrade_opts: Option<HttpUpgradeOpts>,
+        #[serde(alias = "xhttp-opts", default)]
+        xhttp_opts: Option<XhttpOpts>,
+        #[serde(alias = "shadow-tls-opts", default)]
+        shadow_tls_opts: Option<ShadowTlsOpts>,
     },
-    /// Trojan（必须 TLS）。
+    /// Trojan（必须 TLS，或 ShadowTLS 包装替代 TLS）。
     #[serde(rename = "trojan")]
     Trojan {
         name: String,
@@ -599,10 +630,107 @@ pub enum Proxy {
         password: String,
         #[serde(default)]
         sni: Option<String>,
+        #[serde(default)]
+        servername: Option<String>,
         #[serde(alias = "skip-cert-verify", default)]
         skip_cert_verify: bool,
         #[serde(default)]
         udp: bool,
+        /// 传输方式（tcp / ws / grpc / h2 / httpupgrade / xhttp）。
+        #[serde(default)]
+        network: Option<String>,
+        #[serde(alias = "ws-opts", default)]
+        ws_opts: Option<WsOpts>,
+        #[serde(alias = "h2-opts", default)]
+        h2_opts: Option<H2Opts>,
+        #[serde(alias = "grpc-opts", default)]
+        grpc_opts: Option<GrpcOpts>,
+        #[serde(alias = "http-upgrade-opts", default)]
+        http_upgrade_opts: Option<HttpUpgradeOpts>,
+        #[serde(alias = "xhttp-opts", default)]
+        xhttp_opts: Option<XhttpOpts>,
+        #[serde(default)]
+        alpn: Vec<String>,
+        #[serde(alias = "client-fingerprint", default)]
+        client_fingerprint: Option<String>,
+        #[serde(alias = "shadow-tls-opts", default)]
+        shadow_tls_opts: Option<ShadowTlsOpts>,
+    },
+    /// AnyTLS（TLS + 多路复用 session + padding scheme，UDP 走 UoT v2）。
+    #[serde(rename = "anytls")]
+    Anytls {
+        name: String,
+        server: String,
+        port: u16,
+        #[serde(default)]
+        password: String,
+        #[serde(default)]
+        sni: Option<String>,
+        #[serde(default)]
+        servername: Option<String>,
+        #[serde(alias = "skip-cert-verify", default)]
+        skip_cert_verify: bool,
+        #[serde(default)]
+        udp: bool,
+        #[serde(default)]
+        alpn: Vec<String>,
+        #[serde(alias = "client-fingerprint", default)]
+        client_fingerprint: Option<String>,
+        /// 空闲 session 检查间隔（秒，<=5 按参考实现钳制为 30）。
+        #[serde(alias = "idle-session-check-interval", default)]
+        idle_session_check_interval: Option<u64>,
+        /// 空闲 session 超时（秒，<=5 按参考实现钳制为 30）。
+        #[serde(alias = "idle-session-timeout", default)]
+        idle_session_timeout: Option<u64>,
+        #[serde(alias = "min-idle-session", default)]
+        min_idle_session: Option<usize>,
+        #[serde(alias = "disable-reuse", default)]
+        disable_reuse: bool,
+        /// cmdSettings 的 client 字段（mihomo client-metadata）。
+        #[serde(alias = "client-metadata", default)]
+        client_metadata: Option<String>,
+        #[serde(alias = "shadow-tls-opts", default)]
+        shadow_tls_opts: Option<ShadowTlsOpts>,
+    },
+    /// ShadowTLS 独立节点（v1/v2/v3 伪装包装层）。
+    ///
+    /// ShadowTLS 本身不承载目标地址：单独使用时字节流直达后端（适合做
+    /// relay/dialer-proxy 前置跳）；带 `cipher` 时内层按 Shadowsocks 处理
+    /// （内层密码取 `ss-password`/`inner-password`，缺省用顶层 password
+    /// 之外的空串会报错，须显式给出）。
+    #[serde(rename = "shadowtls", alias = "shadow-tls")]
+    Shadowtls {
+        name: String,
+        server: String,
+        port: u16,
+        #[serde(default)]
+        password: String,
+        /// 协议版本 1/2/3，缺省 3。
+        #[serde(default)]
+        version: Option<u8>,
+        /// 握手 SNI（host 为 plugin 写法别名）。
+        #[serde(default)]
+        sni: Option<String>,
+        #[serde(default)]
+        host: Option<String>,
+        #[serde(alias = "skip-cert-verify", default)]
+        skip_cert_verify: bool,
+        #[serde(default)]
+        udp: bool,
+        /// 缺省 None 表示未配置（用默认 h2,http/1.1）；显式空列表保持为空。
+        #[serde(default)]
+        alpn: Option<Vec<String>>,
+        #[serde(alias = "strict-mode", default)]
+        strict_mode: bool,
+        #[serde(alias = "client-fingerprint", default)]
+        client_fingerprint: Option<String>,
+        /// 内层 Shadowsocks cipher（可选）。
+        #[serde(default)]
+        cipher: Option<String>,
+        #[serde(alias = "ss-password", default)]
+        ss_password: Option<String>,
+        #[serde(alias = "inner-password", default)]
+        inner_password: Option<String>,
     },
     /// DNS Hijack 特殊出站（配合 DST-PORT,53 规则交由内置 DNS 处理）。
     #[serde(rename = "dns")]
@@ -648,8 +776,14 @@ pub enum Proxy {
         skip_cert_verify: bool,
         #[serde(alias = "udp-relay-mode", default)]
         udp_relay_mode: Option<String>,
-        #[serde(alias = "congestion-control", default)]
+        #[serde(alias = "congestion-control", alias = "congestion-controller", default)]
         congestion_control: Option<String>,
+        #[serde(alias = "max-udp-relay-packet-size", default)]
+        max_udp_relay_packet_size: Option<usize>,
+        #[serde(alias = "heartbeat-interval", default)]
+        heartbeat_interval: Option<u64>,
+        #[serde(alias = "disable-sni", default)]
+        disable_sni: bool,
     },
     /// WireGuard（Noise_IKpsk2 + 用户态 TCP/IP 栈）。
     #[serde(rename = "wireguard", alias = "wg")]
@@ -672,6 +806,14 @@ pub enum Proxy {
         mtu: Option<usize>,
         #[serde(default)]
         udp: bool,
+        #[serde(alias = "persistent-keepalive", default)]
+        persistent_keepalive: Option<u16>,
+        #[serde(alias = "allowed-ips", default, deserialize_with = "de_string_or_vec")]
+        allowed_ips: Vec<String>,
+        /// 多 peer 写法（mihomo peers）；非空时取第一个 peer 的
+        /// server/port/public-key/preshared-key/reserved 覆盖顶层字段。
+        #[serde(default)]
+        peers: Vec<WgPeer>,
     },
     /// CNS（CONNECT 伪装 + xor 流，jieluojun/mihomo transport/cns）。
     #[serde(rename = "cns")]
@@ -695,8 +837,144 @@ pub enum Proxy {
         #[serde(default)]
         servername: Option<String>,
     },
+    /// Mieru（XChaCha20-Poly1305 加密 session 多路复用，TCP/UDP 两种 underlay）。
+    #[serde(rename = "mieru")]
+    Mieru {
+        name: String,
+        server: String,
+        /// 与 port-range 二选一（mihomo 校验恰好一个）。
+        #[serde(default)]
+        port: Option<u16>,
+        #[serde(alias = "port-range", default)]
+        port_range: Option<String>,
+        #[serde(default)]
+        username: String,
+        #[serde(default)]
+        password: String,
+        /// TCP / UDP（缺省 TCP）。
+        #[serde(default)]
+        transport: Option<String>,
+        #[serde(default)]
+        udp: bool,
+        /// MULTIPLEXING_OFF/LOW/MIDDLE/HIGH/DEFAULT。
+        #[serde(default)]
+        multiplexing: Option<String>,
+        /// HANDSHAKE_STANDARD / HANDSHAKE_NO_WAIT / HANDSHAKE_DEFAULT。
+        #[serde(alias = "handshake-mode", default)]
+        handshake_mode: Option<String>,
+        /// base64 编码的 TrafficPattern protobuf。
+        #[serde(alias = "traffic-pattern", default)]
+        traffic_pattern: Option<String>,
+    },
+    /// Snell v1-v5（v5 按 v4 线格式兼容；v6 明确报错）。
+    #[serde(rename = "snell")]
+    Snell {
+        name: String,
+        server: String,
+        port: u16,
+        #[serde(default)]
+        psk: String,
+        /// 仅 v6 支持，v1-v5 非空时报错（与 mihomo 一致）。
+        #[serde(default)]
+        userkey: Option<String>,
+        #[serde(default)]
+        udp: bool,
+        /// 缺省 v1；5 映射为 v4 线格式。
+        #[serde(default)]
+        version: Option<u8>,
+        #[serde(default)]
+        reuse: bool,
+        /// 仅 v6 支持，v1-v5 非空时报错。
+        #[serde(default)]
+        mode: Option<String>,
+        #[serde(alias = "obfs-opts", default)]
+        obfs_opts: Option<SnellObfsOpts>,
+        #[serde(alias = "client-fingerprint", default)]
+        client_fingerprint: Option<String>,
+    },
+    /// SSH 出站（direct-tcpip 通道转发，UDP 不支持）。
+    #[serde(rename = "ssh")]
+    Ssh {
+        name: String,
+        server: String,
+        #[serde(default = "default_ssh_port")]
+        port: u16,
+        #[serde(default)]
+        username: String,
+        #[serde(default)]
+        password: Option<String>,
+        /// 内联 PEM/OpenSSH 私钥文本，或私钥文件路径。
+        #[serde(alias = "private-key", default)]
+        private_key: Option<String>,
+        #[serde(alias = "private-key-passphrase", default)]
+        private_key_passphrase: Option<String>,
+        /// authorized_keys 形式的主机公钥列表（单字符串或列表）；空表示不校验。
+        #[serde(alias = "host-key", default, deserialize_with = "de_string_or_vec")]
+        host_key: Vec<String>,
+        #[serde(
+            alias = "host-key-algorithms",
+            default,
+            deserialize_with = "de_string_or_vec"
+        )]
+        host_key_algorithms: Vec<String>,
+    },
+    /// Hysteria v1（QUIC + 控制流认证 + datagram UDP，与 hysteria2 不兼容）。
+    #[serde(rename = "hysteria")]
+    Hysteria {
+        name: String,
+        server: String,
+        #[serde(default)]
+        port: Option<u16>,
+        /// 端口跳跃范围，如 "443,8443-8450"。
+        #[serde(default)]
+        ports: Option<String>,
+        /// udp（默认）/ wechat-video / faketcp。
+        #[serde(default)]
+        protocol: Option<String>,
+        /// Stash 兼容字段，非空时覆盖 protocol。
+        #[serde(alias = "obfs-protocol", default)]
+        obfs_protocol: Option<String>,
+        #[serde(default)]
+        up: Option<String>,
+        #[serde(alias = "up-speed", default)]
+        up_speed: Option<u64>,
+        #[serde(default)]
+        down: Option<String>,
+        #[serde(alias = "down-speed", default)]
+        down_speed: Option<u64>,
+        /// base64 编码的认证字节，优先于 auth-str。
+        #[serde(default)]
+        auth: Option<String>,
+        #[serde(alias = "auth-str", default)]
+        auth_str: Option<String>,
+        /// XPlus 混淆密码。
+        #[serde(default)]
+        obfs: Option<String>,
+        #[serde(default)]
+        sni: Option<String>,
+        #[serde(default)]
+        alpn: Vec<String>,
+        #[serde(alias = "skip-cert-verify", default)]
+        skip_cert_verify: bool,
+        #[serde(alias = "recv-window-conn", default)]
+        recv_window_conn: Option<u64>,
+        #[serde(alias = "recv-window", default)]
+        recv_window: Option<u64>,
+        #[serde(alias = "disable-mtu-discovery", default)]
+        disable_mtu_discovery: bool,
+        #[serde(alias = "hop-interval", default)]
+        hop_interval: Option<u64>,
+        #[serde(alias = "fast-open", default)]
+        fast_open: bool,
+        #[serde(default)]
+        udp: bool,
+    },
     /// 暂不支持的协议类型：保留名称以便界面展示，选中时给出明确错误。
     Unsupported { name: String, kind: String },
+}
+
+fn default_ssh_port() -> u16 {
+    22
 }
 
 fn default_cns_key() -> String {
@@ -831,7 +1109,7 @@ pub struct HttpOpts {
     pub headers: std::collections::HashMap<String, Vec<String>>,
 }
 
-/// Shadowsocks plugin-opts（v2ray-plugin websocket 模式）。
+/// Shadowsocks plugin-opts（v2ray-plugin websocket / shadow-tls 两种插件共用字段集）。
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct PluginOpts {
@@ -842,6 +1120,281 @@ pub struct PluginOpts {
     pub mux: bool,
     #[serde(alias = "skip-cert-verify")]
     pub skip_cert_verify: bool,
+    /// shadow-tls 插件密码（v2/v3 必填，v1 忽略）。
+    pub password: Option<String>,
+    /// shadow-tls 插件版本 1/2/3。
+    pub version: Option<u8>,
+    /// shadow-tls ALPN；None 表示未配置（默认 h2,http/1.1），显式空列表保持为空。
+    pub alpn: Option<Vec<String>>,
+    #[serde(alias = "strict-mode")]
+    pub strict_mode: bool,
+    #[serde(alias = "client-fingerprint")]
+    pub client_fingerprint: Option<String>,
+    /// v2ray-plugin 附加请求头。
+    #[serde(default, deserialize_with = "de_headers_single")]
+    pub headers: HashMap<String, String>,
+    #[serde(alias = "v2ray-http-upgrade")]
+    pub v2ray_http_upgrade: bool,
+    #[serde(alias = "v2ray-http-upgrade-fast-open")]
+    pub v2ray_http_upgrade_fast_open: bool,
+}
+
+/// 通用 ShadowTLS 包装选项（mihomo `shadow-tls-opts`，可挂在 ss/vmess/vless/trojan/anytls 上）。
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct ShadowTlsOpts {
+    /// 是否启用；缺省（None）视为启用，显式 false 时不包装。
+    pub enable: Option<bool>,
+    pub password: Option<String>,
+    /// 协议版本 1/2/3，缺省 3。
+    pub version: Option<u8>,
+    /// 握手 SNI；缺省用节点 sni/servername/server。
+    pub host: Option<String>,
+    pub sni: Option<String>,
+    /// None 表示未配置（默认 h2,http/1.1），显式空列表保持为空。
+    pub alpn: Option<Vec<String>>,
+    #[serde(alias = "skip-cert-verify")]
+    pub skip_cert_verify: Option<bool>,
+    #[serde(alias = "strict-mode")]
+    pub strict_mode: bool,
+    #[serde(alias = "client-fingerprint")]
+    pub client_fingerprint: Option<String>,
+}
+
+impl ShadowTlsOpts {
+    pub fn enabled(&self) -> bool {
+        self.enable.unwrap_or(true)
+    }
+}
+
+/// Snell `obfs-opts`：mode 为 http / tls（simple-obfs）或 shadow-tls。
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct SnellObfsOpts {
+    pub mode: Option<String>,
+    pub host: Option<String>,
+    /// shadow-tls 密码。
+    pub password: Option<String>,
+    /// shadow-tls 版本 1/2/3，缺省 2（与 mihomo snell 一致）。
+    pub version: Option<u8>,
+    /// shadow-tls ALPN；None 表示未配置（默认 h2,http/1.1）。
+    pub alpn: Option<Vec<String>>,
+    #[serde(alias = "skip-cert-verify")]
+    pub skip_cert_verify: bool,
+    #[serde(alias = "strict-mode")]
+    pub strict_mode: bool,
+    #[serde(alias = "client-fingerprint")]
+    pub client_fingerprint: Option<String>,
+}
+
+/// XHTTP 传输选项（mihomo `xhttp-opts`）。
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct XhttpOpts {
+    pub path: Option<String>,
+    pub host: Option<String>,
+    /// auto / packet-up / stream-up / stream-one。
+    pub mode: Option<String>,
+    #[serde(default, deserialize_with = "de_headers_single")]
+    pub headers: HashMap<String, String>,
+    /// 关闭 stream-up/stream-one 的 gRPC Content-Type 头。
+    #[serde(alias = "no-grpc-header")]
+    pub no_grpc_header: bool,
+    /// padding 长度范围，如 "100-1000" 或单个数字。
+    #[serde(alias = "x-padding-bytes")]
+    pub x_padding_bytes: Option<serde_yaml::Value>,
+    /// packet-up 单个 POST 最大字节数。
+    #[serde(alias = "sc-max-each-post-bytes")]
+    pub sc_max_each_post_bytes: Option<usize>,
+    /// packet-up POST 最小间隔（毫秒）。
+    #[serde(alias = "sc-min-posts-interval-ms")]
+    pub sc_min_posts_interval_ms: Option<u64>,
+    /// XMUX 连接复用设置；缺省不跨流复用。
+    #[serde(alias = "reuse-settings")]
+    pub reuse_settings: Option<XhttpReuseSettings>,
+    /// 上下行分离：下载腿独立连接参数，未设置项继承上行。
+    #[serde(alias = "download-settings")]
+    pub download_settings: Option<Box<XhttpDownloadSettings>>,
+}
+
+impl XhttpOpts {
+    /// 解析 x-padding-bytes 为 (min, max)，缺省 (100, 1000)。
+    pub fn padding_range(&self) -> (usize, usize) {
+        parse_range_value(self.x_padding_bytes.as_ref()).unwrap_or((100, 1000))
+    }
+}
+
+/// 解析 "100-1000" / 100 / "100" 形式的范围值。
+pub fn parse_range_value(v: Option<&serde_yaml::Value>) -> Option<(usize, usize)> {
+    match v? {
+        serde_yaml::Value::Number(n) => {
+            let x = n.as_u64()? as usize;
+            Some((x, x))
+        }
+        serde_yaml::Value::String(s) => {
+            let s = s.trim();
+            if let Some((a, b)) = s.split_once('-') {
+                let a: usize = a.trim().parse().ok()?;
+                let b: usize = b.trim().parse().ok()?;
+                Some((a.min(b), a.max(b)))
+            } else {
+                let x: usize = s.parse().ok()?;
+                Some((x, x))
+            }
+        }
+        _ => None,
+    }
+}
+
+/// XHTTP XMUX 复用设置（值可为数字或 "a-b" 范围字符串，取下限参与池化决策）。
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct XhttpReuseSettings {
+    #[serde(alias = "max-concurrency")]
+    pub max_concurrency: Option<serde_yaml::Value>,
+    #[serde(alias = "max-connections")]
+    pub max_connections: Option<serde_yaml::Value>,
+    #[serde(alias = "c-max-reuse-times")]
+    pub c_max_reuse_times: Option<serde_yaml::Value>,
+    #[serde(alias = "h-max-request-times")]
+    pub h_max_request_times: Option<serde_yaml::Value>,
+    #[serde(alias = "h-max-reusable-secs")]
+    pub h_max_reusable_secs: Option<serde_yaml::Value>,
+    #[serde(alias = "h-keep-alive-period")]
+    pub h_keep_alive_period: Option<serde_yaml::Value>,
+}
+
+impl XhttpReuseSettings {
+    pub fn max_concurrency(&self) -> usize {
+        parse_range_value(self.max_concurrency.as_ref())
+            .map(|(a, _)| a)
+            .unwrap_or(0)
+    }
+    pub fn max_connections(&self) -> usize {
+        parse_range_value(self.max_connections.as_ref())
+            .map(|(a, _)| a)
+            .unwrap_or(0)
+    }
+}
+
+/// XHTTP download-settings（下载腿覆盖项）。
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct XhttpDownloadSettings {
+    pub server: Option<String>,
+    pub port: Option<u16>,
+    pub path: Option<String>,
+    pub host: Option<String>,
+    #[serde(default, deserialize_with = "de_headers_single")]
+    pub headers: HashMap<String, String>,
+    pub tls: Option<bool>,
+    #[serde(alias = "skip-cert-verify")]
+    pub skip_cert_verify: Option<bool>,
+    pub sni: Option<String>,
+    pub servername: Option<String>,
+    pub alpn: Option<Vec<String>>,
+    #[serde(alias = "client-fingerprint")]
+    pub client_fingerprint: Option<String>,
+    #[serde(alias = "reality-opts")]
+    pub reality_opts: Option<RealityOpts>,
+    #[serde(alias = "reuse-settings")]
+    pub reuse_settings: Option<XhttpReuseSettings>,
+    /// 嵌套 xhttp-opts 写法（path/host/headers 亦可写在这里）。
+    #[serde(alias = "xhttp-opts")]
+    pub xhttp_opts: Option<Box<XhttpOpts>>,
+}
+
+/// HTTP/2 传输选项（mihomo `h2-opts`，network: h2）。
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct H2Opts {
+    /// :authority 候选列表（单字符串或列表）；缺省用 servername/server。
+    #[serde(default, deserialize_with = "de_string_or_vec")]
+    pub host: Vec<String>,
+    pub path: Option<String>,
+    /// 附加请求头（sing-box http transport 写法兼容）。
+    #[serde(default, deserialize_with = "de_headers_single")]
+    pub headers: HashMap<String, String>,
+}
+
+/// gRPC（Gun）传输选项（mihomo `grpc-opts`，network: grpc）。
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct GrpcOpts {
+    /// 服务名；请求路径为 `/{service-name}/Tun`，缺省 GunService。
+    /// 以 `/` 开头时视为完整路径（Xray serviceName 含路径写法兼容）。
+    #[serde(alias = "grpc-service-name", alias = "service-name", alias = "service_name")]
+    pub service_name: Option<String>,
+    #[serde(alias = "grpc-user-agent", alias = "user-agent")]
+    pub user_agent: Option<String>,
+    /// HTTP/2 PING 间隔（秒），0/缺省不发。
+    #[serde(alias = "ping-interval")]
+    pub ping_interval: Option<u64>,
+    #[serde(alias = "max-connections")]
+    pub max_connections: Option<usize>,
+    #[serde(alias = "min-streams")]
+    pub min_streams: Option<usize>,
+    #[serde(alias = "max-streams")]
+    pub max_streams: Option<usize>,
+}
+
+impl GrpcOpts {
+    pub fn service_name(&self) -> &str {
+        self.service_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .unwrap_or("GunService")
+    }
+    /// Gun 请求路径：`/{service-name}/Tun`（service-name 以 / 开头时原样用）。
+    pub fn path(&self) -> String {
+        let name = self.service_name();
+        if name.starts_with('/') {
+            name.to_string()
+        } else {
+            format!("/{name}/Tun")
+        }
+    }
+    pub fn to_meta(&self) -> meta_config::GrpcOptions {
+        meta_config::GrpcOptions {
+            grpc_service_name: self.service_name().to_string(),
+            grpc_user_agent: self.user_agent.clone().unwrap_or_default(),
+            ping_interval: self.ping_interval.unwrap_or(0),
+            max_connections: self.max_connections.unwrap_or(0),
+            min_streams: self.min_streams.unwrap_or(0),
+            max_streams: self.max_streams.unwrap_or(0),
+        }
+    }
+}
+
+/// HTTP Upgrade 传输选项（network: httpupgrade，sing-box 写法兼容；
+/// mihomo 写法为 ws-opts.v2ray-http-upgrade，两者都支持）。
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct HttpUpgradeOpts {
+    pub host: Option<String>,
+    pub path: Option<String>,
+    #[serde(default, deserialize_with = "de_headers_single")]
+    pub headers: HashMap<String, String>,
+}
+
+/// WireGuard peer（mihomo `peers` 列表项）。
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct WgPeer {
+    pub server: Option<String>,
+    pub port: Option<u16>,
+    pub ip: Option<String>,
+    pub ipv6: Option<String>,
+    #[serde(alias = "public-key")]
+    pub public_key: Option<String>,
+    #[serde(alias = "preshared-key")]
+    pub preshared_key: Option<String>,
+    pub reserved: Option<Vec<u8>>,
+    #[serde(alias = "allowed-ips", default, deserialize_with = "de_string_or_vec")]
+    pub allowed_ips: Vec<String>,
+    #[serde(alias = "persistent-keepalive")]
+    pub persistent_keepalive: Option<u16>,
 }
 
 /// WebSocket 传输选项（VMess / VLESS over ws）。
@@ -944,7 +1497,39 @@ impl Proxy {
             | Proxy::Hysteria2 { server, port, .. }
             | Proxy::Tuic { server, port, .. }
             | Proxy::Cns { server, port, .. }
+            | Proxy::Anytls { server, port, .. }
+            | Proxy::Shadowtls { server, port, .. }
+            | Proxy::Snell { server, port, .. }
+            | Proxy::Ssh { server, port, .. }
             | Proxy::Wireguard { server, port, .. } => Some((server.clone(), *port)),
+            // mieru 可能只有 port-range、hysteria 可能只有 ports：取范围首端口
+            // 作为 relay 前一跳拨号目标的近似（实际连接时再按范围选端口）。
+            Proxy::Mieru {
+                server,
+                port,
+                port_range,
+                ..
+            } => port
+                .or_else(|| {
+                    port_range
+                        .as_deref()
+                        .and_then(|r| r.split('-').next())
+                        .and_then(|p| p.trim().parse().ok())
+                })
+                .map(|p| (server.clone(), p)),
+            Proxy::Hysteria {
+                server,
+                port,
+                ports,
+                ..
+            } => port
+                .or_else(|| {
+                    ports
+                        .as_deref()
+                        .and_then(|r| r.split([',', '-']).next())
+                        .and_then(|p| p.trim().parse().ok())
+                })
+                .map(|p| (server.clone(), p)),
             Proxy::Direct { .. } | Proxy::Dns { .. } | Proxy::Unsupported { .. } => None,
         }
     }
@@ -963,6 +1548,12 @@ impl Proxy {
             | Proxy::Tuic { name, .. }
             | Proxy::Wireguard { name, .. }
             | Proxy::Cns { name, .. }
+            | Proxy::Anytls { name, .. }
+            | Proxy::Shadowtls { name, .. }
+            | Proxy::Mieru { name, .. }
+            | Proxy::Snell { name, .. }
+            | Proxy::Ssh { name, .. }
+            | Proxy::Hysteria { name, .. }
             | Proxy::Unsupported { name, .. } => name,
         }
     }
@@ -982,6 +1573,12 @@ impl Proxy {
             Proxy::Tuic { .. } => "tuic",
             Proxy::Wireguard { .. } => "wireguard",
             Proxy::Cns { .. } => "cns",
+            Proxy::Anytls { .. } => "anytls",
+            Proxy::Shadowtls { .. } => "shadowtls",
+            Proxy::Mieru { .. } => "mieru",
+            Proxy::Snell { .. } => "snell",
+            Proxy::Ssh { .. } => "ssh",
+            Proxy::Hysteria { .. } => "hysteria",
             Proxy::Unsupported { kind, .. } => kind.as_str(),
         }
     }
@@ -2235,4 +2832,367 @@ proxies:
             other => panic!("expected Shadowsocks, got {other:?}"),
         }
     }
+    #[test]
+    fn anytls_shadowtls_xhttp_parse() {
+        let yaml = r#"
+proxies:
+  - name: at
+    type: anytls
+    server: example.com
+    port: 443
+    password: pw1
+    sni: sni.example.com
+    skip-cert-verify: true
+    udp: true
+    alpn: [h2, http/1.1]
+    idle-session-check-interval: 45
+    idle-session-timeout: 90
+    min-idle-session: 2
+    disable-reuse: false
+  - name: st
+    type: shadowtls
+    server: 1.2.3.4
+    port: 443
+    password: pw2
+    version: 3
+    sni: www.example.com
+    strict-mode: true
+    cipher: aes-128-gcm
+    ss-password: pw3
+  - name: ss-st
+    type: ss
+    server: 1.2.3.4
+    port: 443
+    cipher: 2022-blake3-aes-128-gcm
+    password: abc=
+    plugin: shadow-tls
+    plugin-opts:
+      host: www.example.com
+      password: pw4
+      version: 2
+      alpn: [h2]
+  - name: vl-xhttp
+    type: vless
+    server: example.com
+    port: 443
+    uuid: b831381d-6324-4d53-ad4f-8cda48b30811
+    tls: true
+    network: xhttp
+    xhttp-opts:
+      path: /api/
+      host: cdn.example.com
+      mode: packet-up
+      headers:
+        X-Test: "1"
+      x-padding-bytes: "50-200"
+      sc-max-each-post-bytes: 65536
+      reuse-settings:
+        max-concurrency: "16-32"
+        max-connections: 4
+  - name: tr-shadow
+    type: trojan
+    server: example.com
+    port: 443
+    password: pw5
+    sni: www.example.com
+    shadow-tls-opts:
+      password: pw6
+      version: 3
+"#;
+        let cfg: Config = serde_yaml::from_str(yaml).unwrap();
+        assert!(cfg.warnings.is_empty(), "{:?}", cfg.warnings);
+        match &cfg.proxies[0] {
+            Proxy::Anytls { password, sni, idle_session_check_interval, min_idle_session, .. } => {
+                assert_eq!(password, "pw1");
+                assert_eq!(sni.as_deref(), Some("sni.example.com"));
+                assert_eq!(*idle_session_check_interval, Some(45));
+                assert_eq!(*min_idle_session, Some(2));
+            }
+            other => panic!("expected Anytls, got {other:?}"),
+        }
+        match &cfg.proxies[1] {
+            Proxy::Shadowtls { version, strict_mode, cipher, ss_password, .. } => {
+                assert_eq!(*version, Some(3));
+                assert!(*strict_mode);
+                assert_eq!(cipher.as_deref(), Some("aes-128-gcm"));
+                assert_eq!(ss_password.as_deref(), Some("pw3"));
+            }
+            other => panic!("expected Shadowtls, got {other:?}"),
+        }
+        match &cfg.proxies[2] {
+            Proxy::Shadowsocks { plugin, plugin_opts, .. } => {
+                assert_eq!(plugin.as_deref(), Some("shadow-tls"));
+                let o = plugin_opts.as_ref().unwrap();
+                assert_eq!(o.version, Some(2));
+                assert_eq!(o.password.as_deref(), Some("pw4"));
+                assert_eq!(o.alpn.as_deref(), Some(&["h2".to_string()][..]));
+            }
+            other => panic!("expected Shadowsocks, got {other:?}"),
+        }
+        match &cfg.proxies[3] {
+            Proxy::Vless { network, xhttp_opts, .. } => {
+                assert_eq!(network.as_deref(), Some("xhttp"));
+                let o = xhttp_opts.as_ref().unwrap();
+                assert_eq!(o.path.as_deref(), Some("/api/"));
+                assert_eq!(o.mode.as_deref(), Some("packet-up"));
+                assert_eq!(o.padding_range(), (50, 200));
+                assert_eq!(o.sc_max_each_post_bytes, Some(65536));
+                let reuse = o.reuse_settings.as_ref().unwrap();
+                assert_eq!(reuse.max_concurrency(), 16);
+                assert_eq!(reuse.max_connections(), 4);
+            }
+            other => panic!("expected Vless, got {other:?}"),
+        }
+        match &cfg.proxies[4] {
+            Proxy::Trojan { shadow_tls_opts, .. } => {
+                let o = shadow_tls_opts.as_ref().unwrap();
+                assert!(o.enabled());
+                assert_eq!(o.version, Some(3));
+            }
+            other => panic!("expected Trojan, got {other:?}"),
+        }
+        assert_eq!(cfg.proxies[0].type_name(), "anytls");
+        assert_eq!(cfg.proxies[1].type_name(), "shadowtls");
+    }
+
+    #[test]
+    fn mieru_snell_ssh_hysteria_parse() {
+        let text = r#"
+proxies:
+  - name: mieru-node
+    type: mieru
+    server: example.com
+    port-range: 8000-9000
+    transport: UDP
+    udp: true
+    username: user1
+    password: pass1
+    multiplexing: MULTIPLEXING_HIGH
+    handshake-mode: HANDSHAKE_NO_WAIT
+    traffic-pattern: "CAE="
+  - name: snell-node
+    type: snell
+    server: example.com
+    port: 8388
+    psk: secret
+    version: 5
+    reuse: true
+    udp: true
+    obfs-opts:
+      mode: tls
+      host: bing.com
+  - name: ssh-node
+    type: ssh
+    server: example.com
+    username: root
+    private-key: /tmp/id_ed25519
+    private-key-passphrase: phrase
+    host-key: "SHA256:abc"
+    host-key-algorithms: [ssh-ed25519, rsa-sha2-512]
+  - name: hy-node
+    type: hysteria
+    server: example.com
+    ports: 443,8443-8445
+    hop-interval: 15
+    protocol: wechat-video
+    up: 100 Mbps
+    down-speed: 200
+    auth-str: hello
+    obfs: obfspw
+    sni: example.com
+    alpn: [hysteria]
+    skip-cert-verify: true
+    recv-window: 33554432
+    recv-window-conn: 8388608
+    fast-open: true
+"#;
+        let cfg = Config::from_str(text).unwrap();
+        assert_eq!(cfg.proxies.len(), 4);
+        match &cfg.proxies[0] {
+            Proxy::Mieru {
+                port,
+                port_range,
+                transport,
+                multiplexing,
+                handshake_mode,
+                traffic_pattern,
+                ..
+            } => {
+                assert_eq!(*port, None);
+                assert_eq!(port_range.as_deref(), Some("8000-9000"));
+                assert_eq!(transport.as_deref(), Some("UDP"));
+                assert_eq!(multiplexing.as_deref(), Some("MULTIPLEXING_HIGH"));
+                assert_eq!(handshake_mode.as_deref(), Some("HANDSHAKE_NO_WAIT"));
+                assert_eq!(traffic_pattern.as_deref(), Some("CAE="));
+            }
+            other => panic!("expected Mieru, got {other:?}"),
+        }
+        match &cfg.proxies[1] {
+            Proxy::Snell {
+                version,
+                reuse,
+                obfs_opts,
+                ..
+            } => {
+                assert_eq!(*version, Some(5));
+                assert!(*reuse);
+                let o = obfs_opts.as_ref().unwrap();
+                assert_eq!(o.mode.as_deref(), Some("tls"));
+                assert_eq!(o.host.as_deref(), Some("bing.com"));
+            }
+            other => panic!("expected Snell, got {other:?}"),
+        }
+        match &cfg.proxies[2] {
+            Proxy::Ssh {
+                port,
+                private_key,
+                host_key,
+                host_key_algorithms,
+                ..
+            } => {
+                assert_eq!(*port, 22);
+                assert_eq!(private_key.as_deref(), Some("/tmp/id_ed25519"));
+                assert_eq!(host_key, &vec!["SHA256:abc".to_string()]);
+                assert_eq!(host_key_algorithms.len(), 2);
+            }
+            other => panic!("expected Ssh, got {other:?}"),
+        }
+        match &cfg.proxies[3] {
+            Proxy::Hysteria {
+                ports,
+                hop_interval,
+                protocol,
+                down_speed,
+                auth_str,
+                recv_window,
+                fast_open,
+                ..
+            } => {
+                assert_eq!(ports.as_deref(), Some("443,8443-8445"));
+                assert_eq!(*hop_interval, Some(15));
+                assert_eq!(protocol.as_deref(), Some("wechat-video"));
+                assert_eq!(*down_speed, Some(200));
+                assert_eq!(auth_str.as_deref(), Some("hello"));
+                assert_eq!(*recv_window, Some(33554432));
+                assert!(*fast_open);
+            }
+            other => panic!("expected Hysteria, got {other:?}"),
+        }
+        assert_eq!(cfg.proxies[0].type_name(), "mieru");
+        assert_eq!(cfg.proxies[1].type_name(), "snell");
+        assert_eq!(cfg.proxies[2].type_name(), "ssh");
+        assert_eq!(cfg.proxies[3].type_name(), "hysteria");
+    }
+    #[test]
+    fn transport_opts_parse_h2_grpc_httpupgrade() {
+        let yaml = r#"
+proxies:
+  - name: vl-h2
+    type: vless
+    server: 1.2.3.4
+    port: 443
+    uuid: 2d30816d-c036-4786-a4f4-165a03c47b6b
+    tls: true
+    network: h2
+    h2-opts:
+      host: [front.example.com, backup.example.com]
+      path: /h2
+  - name: vm-grpc
+    type: vmess
+    server: 1.2.3.4
+    port: 443
+    uuid: 2d30816d-c036-4786-a4f4-165a03c47b6b
+    tls: true
+    network: grpc
+    grpc-opts:
+      grpc-service-name: mysvc
+      ping-interval: 15
+      max-connections: 2
+      min-streams: 1
+      max-streams: 4
+  - name: tr-upgrade
+    type: trojan
+    server: 1.2.3.4
+    port: 443
+    password: secret
+    network: httpupgrade
+    http-upgrade-opts:
+      host: front.example.com
+      path: /up
+      headers:
+        X-Test: "1"
+  - name: wg1
+    type: wireguard
+    server: 1.2.3.4
+    port: 51820
+    ip: 172.16.0.2/32
+    ipv6: fd00::2/128
+    private-key: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+    public-key: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+    persistent-keepalive: 25
+    peers:
+      - server: 5.6.7.8
+        port: 51821
+        public-key: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+        allowed-ips: ["0.0.0.0/0", "::/0"]
+  - name: tuic1
+    type: tuic
+    server: 1.2.3.4
+    port: 443
+    token: tok
+    udp-relay-mode: quic
+    congestion-controller: bbr
+    max-udp-relay-packet-size: 1400
+    heartbeat-interval: 5000
+"#;
+        let cfg = Config::from_str(yaml).unwrap();
+        assert!(cfg.warnings.is_empty(), "{:?}", cfg.warnings);
+        match &cfg.proxies[0] {
+            Proxy::Vless { h2_opts, .. } => {
+                let o = h2_opts.as_ref().unwrap();
+                assert_eq!(o.host, vec!["front.example.com", "backup.example.com"]);
+                assert_eq!(o.path.as_deref(), Some("/h2"));
+            }
+            other => panic!("expected Vless, got {other:?}"),
+        }
+        match &cfg.proxies[1] {
+            Proxy::Vmess { grpc_opts, .. } => {
+                let o = grpc_opts.as_ref().unwrap();
+                assert_eq!(o.service_name(), "mysvc");
+                assert_eq!(o.path(), "/mysvc/Tun");
+                assert_eq!(o.ping_interval, Some(15));
+                assert_eq!(o.max_connections, Some(2));
+            }
+            other => panic!("expected Vmess, got {other:?}"),
+        }
+        match &cfg.proxies[2] {
+            Proxy::Trojan { http_upgrade_opts, .. } => {
+                let o = http_upgrade_opts.as_ref().unwrap();
+                assert_eq!(o.host.as_deref(), Some("front.example.com"));
+                assert_eq!(o.path.as_deref(), Some("/up"));
+                assert_eq!(o.headers.get("X-Test").map(String::as_str), Some("1"));
+            }
+            other => panic!("expected Trojan, got {other:?}"),
+        }
+        match &cfg.proxies[3] {
+            Proxy::Wireguard { ipv6, persistent_keepalive, peers, .. } => {
+                assert_eq!(ipv6.as_deref(), Some("fd00::2/128"));
+                assert_eq!(*persistent_keepalive, Some(25));
+                assert_eq!(peers.len(), 1);
+                assert_eq!(peers[0].server.as_deref(), Some("5.6.7.8"));
+                assert_eq!(peers[0].allowed_ips.len(), 2);
+            }
+            other => panic!("expected Wireguard, got {other:?}"),
+        }
+        match &cfg.proxies[4] {
+            Proxy::Tuic { udp_relay_mode, congestion_control, max_udp_relay_packet_size, heartbeat_interval, .. } => {
+                assert_eq!(udp_relay_mode.as_deref(), Some("quic"));
+                assert_eq!(congestion_control.as_deref(), Some("bbr"));
+                assert_eq!(*max_udp_relay_packet_size, Some(1400));
+                assert_eq!(*heartbeat_interval, Some(5000));
+            }
+            other => panic!("expected Tuic, got {other:?}"),
+        }
+    }
+
 }

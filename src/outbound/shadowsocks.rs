@@ -13,13 +13,22 @@ use super::Target;
 /// SS AEAD 单个 chunk 的最大明文长度（长度字段为 2 字节，最高两位有约定语义）。
 const MAX_CHUNK: usize = 0x3FFF;
 
-/// v2ray-plugin websocket 传输参数（mux 仅支持 false）。
+/// SS 插件传输参数。
 #[derive(Debug, Clone)]
-pub struct SsPlugin {
-    pub host: String,
-    pub path: String,
-    pub tls: bool,
-    pub skip_cert_verify: bool,
+pub enum SsPlugin {
+    /// v2ray-plugin websocket（mux:true 走 mux.cool 多路）。
+    V2ray {
+        host: String,
+        path: String,
+        tls: bool,
+        skip_cert_verify: bool,
+        mux: bool,
+        headers: std::collections::HashMap<String, String>,
+        http_upgrade: bool,
+        http_upgrade_fast_open: bool,
+    },
+    /// shadow-tls v1/v2/v3 伪装包装。
+    ShadowTls(super::shadowtls::ShadowTlsParams),
 }
 
 /// Shadowsocks 节点连接参数。
@@ -42,7 +51,65 @@ pub struct SsConn {
     stream: meta_protocol::BoxStream,
     cipher: CipherKind,
     enc: Direction,
-    dec: Direction,
+    /// 解密方向状态；首读时先读服务端 salt 派生子密钥后初始化。
+    dec: Option<Direction>,
+    master_key: Vec<u8>,
+}
+
+/// 在 base 流上叠加 SS 插件传输（v2ray-plugin WS/mux.cool 或 shadow-tls），
+/// SS AEAD 与 SS2022 共用。
+pub async fn apply_plugin(
+    stream: meta_protocol::BoxStream,
+    plugin: &Option<SsPlugin>,
+    port: u16,
+) -> anyhow::Result<meta_protocol::BoxStream> {
+    match plugin {
+        Some(SsPlugin::V2ray {
+            host,
+            path,
+            tls,
+            skip_cert_verify,
+            mux,
+            headers,
+            http_upgrade,
+            http_upgrade_fast_open,
+        }) => {
+            let base: meta_protocol::BoxStream = if *tls {
+                let alpn = vec!["http/1.1".to_string()];
+                Box::new(
+                    super::tls::connect_any_alpn(stream, host, *skip_cert_verify, &alpn, false)
+                        .await?
+                        .0,
+                )
+            } else {
+                stream
+            };
+            let mut ws_opts = meta_config::WsOptions {
+                path: path.clone(),
+                v2ray_http_upgrade: *http_upgrade,
+                v2ray_http_upgrade_fast_open: *http_upgrade_fast_open,
+                ..Default::default()
+            };
+            ws_opts.headers.insert("Host".to_string(), host.clone());
+            for (k, v) in headers {
+                if !k.eq_ignore_ascii_case("host") {
+                    ws_opts.headers.insert(k.clone(), v.clone());
+                }
+            }
+            let authority = format!("{}:{}", host, port);
+            let (ws, _) =
+                meta_protocol::websocket::connect(base, &authority, &ws_opts, &[]).await?;
+            if *mux {
+                Ok(super::transport::mux_cool(ws))
+            } else {
+                Ok(ws)
+            }
+        }
+        Some(SsPlugin::ShadowTls(params)) => {
+            super::shadowtls::wrap_params(stream, params).await
+        }
+        None => Ok(stream),
+    }
 }
 
 impl SsConn {
@@ -58,30 +125,7 @@ impl SsConn {
         node: &SsNode,
         target: &Target,
     ) -> anyhow::Result<Self> {
-        // v2ray-plugin websocket：先（可选 TLS +）WS 握手，再在 WS 字节流上跑 SS AEAD。
-        let mut stream: meta_protocol::BoxStream = if let Some(plugin) = &node.plugin {
-            let base: meta_protocol::BoxStream = if plugin.tls {
-                Box::new(
-                    super::tls::connect_any(stream, &plugin.host, plugin.skip_cert_verify)
-                        .await?,
-                )
-            } else {
-                stream
-            };
-            let mut ws_opts = meta_config::WsOptions {
-                path: plugin.path.clone(),
-                ..Default::default()
-            };
-            ws_opts
-                .headers
-                .insert("Host".to_string(), plugin.host.clone());
-            let authority = format!("{}:{}", plugin.host, node.port);
-            let (ws, _) =
-                meta_protocol::websocket::connect(base, &authority, &ws_opts, &[]).await?;
-            ws
-        } else {
-            stream
-        };
+        let mut stream = apply_plugin(stream, &node.plugin, node.port).await?;
 
         let key_len = node.cipher.key_len();
         let master_key = evp_bytes_to_key(node.password.as_bytes(), key_len);
@@ -109,10 +153,8 @@ impl SsConn {
             stream,
             cipher: node.cipher,
             enc,
-            dec: Direction {
-                key: subkey,
-                nonce: [0u8; 12],
-            },
+            dec: None,
+            master_key,
         })
     }
 
@@ -126,6 +168,7 @@ impl SsConn {
             cipher,
             mut enc,
             mut dec,
+            master_key,
         } = self;
         let (mut client_r, mut client_w) = tokio::io::split(client);
         let (mut ss_r, mut ss_w) = tokio::io::split(stream);
@@ -151,7 +194,16 @@ impl SsConn {
         let down = async move {
             let mut buf = vec![0u8; MAX_CHUNK];
             loop {
-                let n = read_decrypted(cipher, &mut dec, &mut ss_r, &mut buf).await?;
+                if dec.is_none() {
+                    // 服务端 salt：派生解密方向子密钥（与上行 salt 独立）。
+                    let mut salt = vec![0u8; cipher.key_len()];
+                    ss_r.read_exact(&mut salt).await?;
+                    dec = Some(Direction {
+                        key: hkdf_sha1(&master_key, &salt, b"ss-subkey", cipher.key_len()),
+                        nonce: [0u8; 12],
+                    });
+                }
+                let n = read_decrypted(cipher, dec.as_mut().unwrap(), &mut ss_r, &mut buf).await?;
                 if n == 0 {
                     break;
                 }

@@ -137,6 +137,13 @@ pub struct VmessNode {
     pub sni: Option<String>,
     pub ws_opts: meta_config::WsOptions,
     pub http_opts: Option<crate::config::HttpOpts>,
+    pub xhttp_opts: Option<crate::config::XhttpOpts>,
+    pub h2_opts: Option<crate::config::H2Opts>,
+    pub grpc_opts: Option<crate::config::GrpcOpts>,
+    pub http_upgrade_opts: Option<crate::config::HttpUpgradeOpts>,
+    pub alpn: Vec<String>,
+    pub client_fingerprint: Option<String>,
+    pub shadow_tls_opts: Option<crate::config::ShadowTlsOpts>,
 }
 
 /// 已建立、完成 VMess 握手的连接。
@@ -156,8 +163,33 @@ pub struct VmessConn {
 
 impl VmessConn {
     pub async fn connect(node: &VmessNode, target: &Target) -> anyhow::Result<Self> {
+        Self::connect_cmd(node, target, 0x01).await
+    }
+
+    /// 直连建 VMess 隧道，command: 0x01=TCP，0x02=UDP。
+    pub async fn connect_cmd(
+        node: &VmessNode,
+        target: &Target,
+        command: u8,
+    ) -> anyhow::Result<Self> {
+        if node.network.eq_ignore_ascii_case("xhttp") {
+            let security = super::Security {
+                tls: node.tls,
+                skip_cert_verify: node.skip_cert_verify,
+                sni: effective_sni(node).to_string(),
+                alpn: node.alpn.clone(),
+                client_fingerprint: node.client_fingerprint.clone(),
+                reality_opts: None,
+                shadow_tls_opts: node.shadow_tls_opts.clone(),
+            };
+            let opts = node.xhttp_opts.clone().unwrap_or_default();
+            let (up, download, hint) =
+                super::xhttp_legs(&node.server, node.port, &opts, &security);
+            let stream = super::xhttp::connect(up, download, hint).await?;
+            return Self::connect_over_transport_cmd(stream, node, target, command).await;
+        }
         let base = tokio::net::TcpStream::connect((node.server.as_str(), node.port)).await?;
-        Self::connect_over(Box::new(base), node, target).await
+        Self::connect_over_cmd(Box::new(base), node, target, command).await
     }
 
     /// 在已有流上建 VMess 隧道（relay 链式转发用；TLS 已由 connect() 叠加，
@@ -167,14 +199,108 @@ impl VmessConn {
         node: &VmessNode,
         target: &Target,
     ) -> anyhow::Result<Self> {
+        Self::connect_over_cmd(base, node, target, 0x01).await
+    }
+
+    pub async fn connect_over_cmd(
+        base: meta_protocol::BoxStream,
+        node: &VmessNode,
+        target: &Target,
+        command: u8,
+    ) -> anyhow::Result<Self> {
         let tls_name = effective_sni(node);
-        let base: meta_protocol::BoxStream = if node.tls {
-            Box::new(
-                super::tls::connect_any(base, tls_name, node.skip_cert_verify).await?,
+        // ShadowTLS 包装替代 TLS 层（与 mihomo 一致）；无 shadow 时按 tls 开关。
+        let shadow_enabled = node
+            .shadow_tls_opts
+            .as_ref()
+            .map(|o| o.enabled())
+            .unwrap_or(false);
+        let base: meta_protocol::BoxStream = if shadow_enabled {
+            super::shadowtls::wrap(
+                base,
+                node.shadow_tls_opts.as_ref().unwrap(),
+                tls_name,
+                node.client_fingerprint.as_deref(),
             )
+            .await?
+        } else if node.tls && !node.network.eq_ignore_ascii_case("xhttp") {
+            let kind = super::transport::TransportKind::parse(Some(&node.network))?;
+            let alpn: Vec<String> = match kind.alpn() {
+                Some(a) => a,
+                None => node.alpn.clone(),
+            };
+            let (stream, negotiated) = super::tls::connect_any_alpn(
+                base,
+                tls_name,
+                node.skip_cert_verify,
+                &alpn,
+                false,
+            )
+            .await?;
+            if matches!(
+                kind,
+                super::transport::TransportKind::H2 | super::transport::TransportKind::Grpc
+            ) {
+                if let Some(n) = negotiated.as_deref() {
+                    if n != "h2" {
+                        anyhow::bail!("vmess {} transport requires ALPN h2, server negotiated {n}", node.network);
+                    }
+                }
+            }
+            Box::new(stream)
         } else {
             base
         };
+        if node.network.eq_ignore_ascii_case("xhttp") {
+            // relay 单流只能 stream-one；TLS 在此叠加（shadow 已替代时不再叠）。
+            let (base, ver) = if shadow_enabled {
+                (base, super::xhttp::HttpVer::Http1)
+            } else if node.tls {
+                let alpn: Vec<String> = if node.alpn.is_empty() {
+                    vec!["h2".to_string(), "http/1.1".to_string()]
+                } else {
+                    node.alpn.clone()
+                };
+                if alpn.iter().any(|a| a == "h3") && !alpn.iter().any(|a| a == "h2" || a == "http/1.1") {
+                    anyhow::bail!("xhttp over HTTP/3 (alpn h3) is not supported");
+                }
+                let (stream, negotiated) = super::tls::connect_any_alpn(
+                    base,
+                    tls_name,
+                    node.skip_cert_verify,
+                    &alpn,
+                    false,
+                )
+                .await?;
+                let ver = if negotiated.as_deref() == Some("h2") {
+                    super::xhttp::HttpVer::Http2
+                } else {
+                    super::xhttp::HttpVer::Http1
+                };
+                (Box::new(stream) as meta_protocol::BoxStream, ver)
+            } else {
+                (base, super::xhttp::HttpVer::Http1)
+            };
+            let opts = node.xhttp_opts.clone().unwrap_or_default();
+            let leg = super::xhttp::Leg {
+                dial: super::xhttp::unused_dial(),
+                host: opts
+                    .host
+                    .clone()
+                    .filter(|v| !v.trim().is_empty())
+                    .unwrap_or_else(|| tls_name.to_string()),
+                scheme: if node.tls { "https".to_string() } else { "http".to_string() },
+                opts,
+                pool_key: None,
+            };
+            let hint = if node.tls {
+                super::xhttp::AutoHint::Tls
+            } else {
+                super::xhttp::AutoHint::Plain
+            };
+            let stream = super::xhttp::connect_over_single(base, ver, &leg, hint).await?;
+            return Self::connect_over_transport_cmd(stream, node, target, command).await;
+        }
         let mut base = base;
         if node.http_opts.is_some() || node.network.eq_ignore_ascii_case("http") {
             // TCP HTTP 伪装：发 HTTP 请求后立刻继续 VMess 握手，
@@ -214,19 +340,63 @@ impl VmessConn {
             });
             base = Box::new(client);
         }
-        let mut stream: meta_protocol::BoxStream = if node.network.eq_ignore_ascii_case("ws") {
-            let authority = format!("{}:{}", tls_name, node.port);
-            let (ws, _) = meta_protocol::websocket::connect(
-                Box::new(base) as meta_protocol::BoxStream,
-                &authority,
-                &node.ws_opts,
-                &[],
-            )
-            .await?;
-            ws
-        } else {
-            Box::new(base)
+        let kind = super::transport::TransportKind::parse(Some(&node.network))?;
+        let stream: meta_protocol::BoxStream = match kind {
+            super::transport::TransportKind::Tcp
+            | super::transport::TransportKind::HttpMasquerade => Box::new(base),
+            super::transport::TransportKind::Ws => {
+                let authority = format!("{}:{}", tls_name, node.port);
+                let (ws, _) = meta_protocol::websocket::connect(
+                    Box::new(base) as meta_protocol::BoxStream,
+                    &authority,
+                    &node.ws_opts,
+                    &[],
+                )
+                .await?;
+                ws
+            }
+            super::transport::TransportKind::H2
+            | super::transport::TransportKind::Grpc
+            | super::transport::TransportKind::HttpUpgrade => {
+                let opts = super::transport::TransportOpts {
+                    kind: Some(kind),
+                    ws_opts: None,
+                    h2_opts: node.h2_opts.clone(),
+                    grpc_opts: node.grpc_opts.clone(),
+                    http_upgrade_opts: node.http_upgrade_opts.clone(),
+                };
+                let authority = match kind {
+                    super::transport::TransportKind::HttpUpgrade => {
+                        format!("{}:{}", tls_name, node.port)
+                    }
+                    _ => tls_name.to_string(),
+                };
+                let scheme = if node.tls || shadow_enabled { "https" } else { "http" };
+                // 直连拨号的 grpc 池复用在 dial_transport 路径处理；此处
+                // base 已是既有流（relay/直连 TCP），不跨流复用。
+                super::transport::apply(Box::new(base), &opts, &authority, scheme, None).await?
+            }
+            super::transport::TransportKind::Xhttp => unreachable!("xhttp handled above"),
         };
+        Self::connect_over_transport_cmd(stream, node, target, command).await
+    }
+
+    /// 在已建立的传输流上做 VMess TCP 握手。
+    pub async fn connect_over_transport(
+        stream: meta_protocol::BoxStream,
+        node: &VmessNode,
+        target: &Target,
+    ) -> anyhow::Result<Self> {
+        Self::connect_over_transport_cmd(stream, node, target, 0x01).await
+    }
+
+    /// VMess 握手，command: 0x01=TCP，0x02=UDP（每 chunk 一个数据报）。
+    pub async fn connect_over_transport_cmd(
+        mut stream: meta_protocol::BoxStream,
+        node: &VmessNode,
+        target: &Target,
+        command: u8,
+    ) -> anyhow::Result<Self> {
         let uuid = super::parse_uuid(&node.uuid)?;
         let cmd_key = cmd_key(&uuid);
 
@@ -260,7 +430,7 @@ impl VmessConn {
         };
         header.push(sec_byte); // P(高4位=0) | Security(低4位)
         header.push(0x00); // Reserved
-        header.push(0x01); // Command = TCP
+        header.push(command); // Command: 1=TCP 2=UDP
         // VMess 地址格式为 [PORT 2B][ATYP][ADDR]：ATYP 1=IPv4、2=域名、3=IPv6。
         header.extend_from_slice(&target.port.to_be_bytes());
         match target.host.parse::<std::net::IpAddr>() {
@@ -324,6 +494,29 @@ impl VmessConn {
             resp_count: 0,
             security: node.security,
         })
+    }
+
+    /// UDP 数据报会话：拆成读写两半（command=2 握手后使用）。
+    pub fn into_udp(self) -> (VmessUdpWriter, VmessUdpReader) {
+        let (reader, writer) = tokio::io::split(self.stream);
+        (
+            VmessUdpWriter {
+                writer,
+                security: self.security,
+                req_key: self.req_key,
+                req_iv: self.req_iv,
+                req_count: self.req_count,
+            },
+            VmessUdpReader {
+                reader,
+                security: self.security,
+                resp_header: self.resp_header,
+                resp_key: self.resp_key,
+                resp_iv: self.resp_iv,
+                resp_count: self.resp_count,
+                header_read: false,
+            },
+        )
     }
 
     /// 加密双向转发。
@@ -390,6 +583,72 @@ impl VmessConn {
         a?;
         b?;
         Ok(())
+    }
+}
+
+/// VMess UDP 写半：每个数据报写成一个 chunk。
+pub struct VmessUdpWriter {
+    writer: tokio::io::WriteHalf<meta_protocol::BoxStream>,
+    security: VmessSecurity,
+    req_key: [u8; 16],
+    req_iv: [u8; 16],
+    req_count: u16,
+}
+
+impl VmessUdpWriter {
+    pub async fn write_packet(&mut self, payload: &[u8]) -> anyhow::Result<()> {
+        if payload.len() > MAX_CHUNK {
+            anyhow::bail!("vmess udp packet too large: {}", payload.len());
+        }
+        write_chunk(
+            self.security,
+            &self.req_key,
+            &self.req_iv,
+            &mut self.req_count,
+            &mut self.writer,
+            payload,
+        )
+        .await
+    }
+}
+
+/// VMess UDP 读半：每个 chunk 是一个数据报；响应头惰性读取。
+pub struct VmessUdpReader {
+    reader: tokio::io::ReadHalf<meta_protocol::BoxStream>,
+    security: VmessSecurity,
+    resp_header: u8,
+    resp_key: [u8; 16],
+    resp_iv: [u8; 16],
+    resp_count: u16,
+    header_read: bool,
+}
+
+impl VmessUdpReader {
+    pub async fn read_packet(&mut self) -> anyhow::Result<Vec<u8>> {
+        if !self.header_read {
+            read_response_header(
+                &mut self.reader,
+                &self.resp_key,
+                &self.resp_iv,
+                self.resp_header,
+            )
+            .await?;
+            self.header_read = true;
+        }
+        loop {
+            let chunk = read_chunk(
+                self.security,
+                &self.resp_key,
+                &self.resp_iv,
+                &mut self.resp_count,
+                &mut self.reader,
+            )
+            .await?;
+            if chunk.is_empty() {
+                anyhow::bail!("vmess udp session closed by server");
+            }
+            return Ok(chunk);
+        }
     }
 }
 

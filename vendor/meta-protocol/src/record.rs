@@ -127,6 +127,7 @@ pub struct RecordStream<S> {
     read_direct: bool,
     write_direct: bool,
     tls13: bool,
+    alpn: Option<String>,
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> RecordStream<S> {
@@ -137,6 +138,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> RecordStream<S> {
             read_direct: true,
             write_direct: true,
             tls13: false,
+            alpn: None,
         }
     }
     pub(crate) fn tls(
@@ -144,16 +146,24 @@ impl<S: AsyncRead + AsyncWrite + Unpin> RecordStream<S> {
         reality: Option<crate::reality::RealityGuard>,
     ) -> Self {
         let tls13 = stream.ssl().version_str() == "TLSv1.3";
+        let alpn = stream
+            .ssl()
+            .selected_alpn_protocol()
+            .map(|p| String::from_utf8_lossy(p).into_owned());
         Self {
             inner: Inner::Tls(stream),
             _reality: reality,
             read_direct: false,
             write_direct: false,
             tls13,
+            alpn,
         }
     }
     pub fn tls13(&self) -> bool {
         self.tls13
+    }
+    pub fn alpn(&self) -> Option<&str> {
+        self.alpn.as_deref()
     }
     pub fn read_direct(&mut self) {
         self.read_direct = true;
@@ -169,6 +179,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> RecordStream<S> {
             read_direct: false,
             write_direct: false,
             tls13: true,
+            alpn: None,
         }
     }
 }

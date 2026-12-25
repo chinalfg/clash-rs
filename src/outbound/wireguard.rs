@@ -18,7 +18,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context as TaskContext, Poll, Waker};
@@ -47,12 +47,15 @@ const KEEPALIVE: u16 = 15;
 pub struct WireguardNode {
     pub server: String,
     pub port: u16,
-    pub tunnel_ip: Ipv4Addr,
+    pub tunnel_ip: Option<Ipv4Addr>,
+    pub tunnel_ipv6: Option<Ipv6Addr>,
     pub private_key: [u8; 32],
     pub public_key: [u8; 32],
     pub preshared_key: Option<[u8; 32]>,
     pub reserved: [u8; 3],
     pub mtu: usize,
+    /// persistent-keepalive（秒）；None 用默认 15，Some(0) 关闭。
+    pub keepalive: Option<u16>,
 }
 
 /// 解码 32 字节 base64 密钥（兼容带/不带 padding 与 URL-safe 变体）。
@@ -80,6 +83,10 @@ pub fn decode_key(s: &str) -> anyhow::Result<[u8; 32]> {
         .try_into()
         .map_err(|_| anyhow::anyhow!("wireguard key must be 32 bytes"))?;
     Ok(arr)
+}
+
+fn smol_v6(v: Ipv6Addr) -> smoltcp::wire::Ipv6Address {
+    smoltcp::wire::Ipv6Address::from(v.octets())
 }
 
 fn smol_v4(v: Ipv4Addr) -> Ipv4Address {
@@ -277,9 +284,11 @@ struct TunnelKey {
     private_key: [u8; 32],
     public_key: [u8; 32],
     preshared_key: Option<[u8; 32]>,
-    tunnel_ip: Ipv4Addr,
+    tunnel_ip: Option<Ipv4Addr>,
+    tunnel_ipv6: Option<Ipv6Addr>,
     reserved: [u8; 3],
     mtu: usize,
+    keepalive: Option<u16>,
 }
 
 static TUNNELS: OnceLock<Mutex<HashMap<TunnelKey, Arc<WgShared>>>> = OnceLock::new();
@@ -293,8 +302,10 @@ async fn get_or_create(node: &WireguardNode) -> anyhow::Result<Arc<WgShared>> {
         public_key: node.public_key,
         preshared_key: node.preshared_key,
         tunnel_ip: node.tunnel_ip,
+        tunnel_ipv6: node.tunnel_ipv6,
         reserved: node.reserved,
         mtu: node.mtu,
+        keepalive: node.keepalive,
     };
     let table = TUNNELS.get_or_init(|| Mutex::new(HashMap::new()));
     if let Some(existing) = table.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
@@ -308,7 +319,11 @@ async fn get_or_create(node: &WireguardNode) -> anyhow::Result<Arc<WgShared>> {
         private,
         public,
         node.preshared_key,
-        Some(KEEPALIVE),
+        match node.keepalive {
+            Some(0) => None,
+            Some(v) => Some(v),
+            None => Some(KEEPALIVE),
+        },
         rand::random::<u32>(),
         None,
     );
@@ -322,14 +337,23 @@ async fn get_or_create(node: &WireguardNode) -> anyhow::Result<Arc<WgShared>> {
     let mut iface = Interface::new(config, &mut dev, SmolInstant::from_millis(now_ms()));
     iface.set_any_ip(true);
     iface.update_ip_addrs(|addrs| {
-        let _ = addrs.push(IpCidr::new(
-            IpAddress::Ipv4(smol_v4(node.tunnel_ip)),
-            32,
-        ));
+        if let Some(v4) = node.tunnel_ip {
+            let _ = addrs.push(IpCidr::new(IpAddress::Ipv4(smol_v4(v4)), 32));
+        }
+        if let Some(v6) = node.tunnel_ipv6 {
+            let _ = addrs.push(IpCidr::new(IpAddress::Ipv6(smol_v6(v6)), 128));
+        }
     });
-    let _ = iface
-        .routes_mut()
-        .add_default_ipv4_route(Ipv4Address::new(0, 0, 0, 0));
+    if node.tunnel_ip.is_some() {
+        let _ = iface
+            .routes_mut()
+            .add_default_ipv4_route(Ipv4Address::new(0, 0, 0, 0));
+    }
+    if node.tunnel_ipv6.is_some() {
+        let _ = iface
+            .routes_mut()
+            .add_default_ipv6_route(smoltcp::wire::Ipv6Address::UNSPECIFIED);
+    }
 
     let shared = Arc::new(WgShared {
         state: Mutex::new(WgState {
@@ -379,12 +403,28 @@ async fn get_or_create(node: &WireguardNode) -> anyhow::Result<Arc<WgShared>> {
     Ok(entry.clone())
 }
 
+/// 目标 IP 与隧道本地地址配对（同族）；隧道未配该族地址时明确报错。
+fn endpoint_pair(node: &WireguardNode, ip: IpAddr) -> anyhow::Result<(IpAddress, IpAddress)> {
+    match ip {
+        IpAddr::V4(v4) => {
+            let local = node
+                .tunnel_ip
+                .ok_or_else(|| anyhow::anyhow!("wireguard node has no IPv4 tunnel address (ip)"))?;
+            Ok((IpAddress::Ipv4(smol_v4(v4)), IpAddress::Ipv4(smol_v4(local))))
+        }
+        IpAddr::V6(v6) => {
+            let local = node.tunnel_ipv6.ok_or_else(|| {
+                anyhow::anyhow!("wireguard node has no IPv6 tunnel address (ipv6) for IPv6 target")
+            })?;
+            Ok((IpAddress::Ipv6(smol_v6(v6)), IpAddress::Ipv6(smol_v6(local))))
+        }
+    }
+}
+
 /// 通过 WireGuard 隧道连接到目标地址，返回可读写的 TCP 流。
 pub async fn connect(node: &WireguardNode, target: &Target) -> anyhow::Result<WgStream> {
     let ip = resolve_host(&target.host).await?;
-    let IpAddr::V4(dst_ip) = ip else {
-        anyhow::bail!("wireguard outbound currently supports IPv4 targets only");
-    };
+    let (dst, local) = endpoint_pair(node, ip)?;
     let shared = get_or_create(node).await?;
     let handle = {
         let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -401,9 +441,9 @@ pub async fn connect(node: &WireguardNode, target: &Target) -> anyhow::Result<Wg
             sock.set_congestion_control(CongestionControl::Cubic);
             sock.connect(
                 iface.context(),
-                IpEndpoint::new(IpAddress::Ipv4(smol_v4(dst_ip)), target.port),
+                IpEndpoint::new(dst, target.port),
                 IpListenEndpoint {
-                    addr: Some(IpAddress::Ipv4(smol_v4(node.tunnel_ip))),
+                    addr: Some(local),
                     port: local_port,
                 },
             )?;
@@ -512,9 +552,7 @@ pub async fn send_udp(
     payload: &[u8],
 ) -> anyhow::Result<Option<Vec<u8>>> {
     let ip = resolve_host(&target.host).await?;
-    let IpAddr::V4(dst_ip) = ip else {
-        anyhow::bail!("wireguard outbound currently supports IPv4 targets only");
-    };
+    let (dst, local) = endpoint_pair(node, ip)?;
     let shared = get_or_create(node).await?;
     let handle = {
         let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -534,14 +572,11 @@ pub async fn send_udp(
             let WgState { sockets, .. } = &mut *st;
             let sock = sockets.get_mut::<smoltcp::socket::udp::Socket>(handle);
             sock.bind(IpListenEndpoint {
-                addr: Some(IpAddress::Ipv4(smol_v4(node.tunnel_ip))),
+                addr: Some(local),
                 port: local_port,
             })
             .map_err(|e| anyhow::anyhow!("wireguard udp bind failed: {e:?}"))?;
-            sock.send_slice(
-                payload,
-                IpEndpoint::new(IpAddress::Ipv4(smol_v4(dst_ip)), target.port),
-            )
+            sock.send_slice(payload, IpEndpoint::new(dst, target.port))
             .map_err(|e| anyhow::anyhow!("wireguard udp send failed: {e:?}"))?;
         }
         st.poll();
@@ -576,7 +611,7 @@ pub fn build_node(
     reserved: Option<&[u8]>,
     mtu: Option<usize>,
 ) -> anyhow::Result<WireguardNode> {
-    let tunnel_ip = ip.parse::<Ipv4Addr>()?;
+    let tunnel_ip = parse_tunnel_ip(ip)?;
     let mut r = [0u8; 3];
     if let Some(v) = reserved {
         if v.len() != 3 {
@@ -587,13 +622,83 @@ pub fn build_node(
     Ok(WireguardNode {
         server: server.to_string(),
         port,
-        tunnel_ip,
+        tunnel_ip: Some(tunnel_ip),
+        tunnel_ipv6: None,
         private_key: decode_key(private_key)?,
         public_key: decode_key(public_key)?,
         preshared_key: preshared_key.map(decode_key).transpose()?,
         reserved: r,
-        mtu: mtu.unwrap_or(MTU_DEFAULT).clamp(1280, 1500),
+        mtu: mtu.unwrap_or(MTU_DEFAULT).clamp(576, 9000),
+        keepalive: None,
     })
+}
+
+/// 解析隧道地址，兼容 CIDR 写法（`172.16.0.2/32`）。
+fn parse_tunnel_ip(s: &str) -> anyhow::Result<Ipv4Addr> {
+    let host = s.trim().split('/').next().unwrap_or_default();
+    Ok(host.parse::<Ipv4Addr>()?)
+}
+
+fn parse_tunnel_ipv6(s: &str) -> anyhow::Result<Ipv6Addr> {
+    let host = s.trim().split('/').next().unwrap_or_default();
+    Ok(host.parse::<Ipv6Addr>()?)
+}
+
+/// 从 Proxy::Wireguard 构造节点（peers 非空时取第一个 peer 覆盖
+/// server/port/public-key/preshared-key/reserved/ip/ipv6/keepalive）。
+pub fn node_from_proxy(proxy: &crate::config::Proxy) -> Option<anyhow::Result<WireguardNode>> {
+    match proxy {
+        crate::config::Proxy::Wireguard {
+            server,
+            port,
+            ip,
+            ipv6,
+            private_key,
+            public_key,
+            preshared_key,
+            reserved,
+            mtu,
+            persistent_keepalive,
+            peers,
+            ..
+        } => Some((|| {
+            let peer = peers.first();
+            let server = peer
+                .and_then(|p| p.server.clone())
+                .unwrap_or_else(|| server.clone());
+            let port = peer.and_then(|p| p.port).unwrap_or(*port);
+            let public_key = peer
+                .and_then(|p| p.public_key.clone())
+                .unwrap_or_else(|| public_key.clone());
+            let preshared_key = peer
+                .and_then(|p| p.preshared_key.clone())
+                .or_else(|| preshared_key.clone());
+            let reserved = peer
+                .and_then(|p| p.reserved.clone())
+                .or_else(|| reserved.clone());
+            let mut node = build_node(
+                &server,
+                port,
+                peer.and_then(|p| p.ip.as_deref()).unwrap_or(ip),
+                private_key,
+                &public_key,
+                preshared_key.as_deref(),
+                reserved.as_deref(),
+                *mtu,
+            )?;
+            let ipv6 = peer
+                .and_then(|p| p.ipv6.clone())
+                .or_else(|| ipv6.clone());
+            if let Some(v6) = ipv6.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+                node.tunnel_ipv6 = Some(parse_tunnel_ipv6(v6)?);
+            }
+            node.keepalive = peer
+                .and_then(|p| p.persistent_keepalive)
+                .or(*persistent_keepalive);
+            Ok(node)
+        })()),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -614,7 +719,7 @@ mod tests {
     fn build_node_defaults() {
         let key = base64::engine::general_purpose::STANDARD.encode([3u8; 32]);
         let node = build_node("1.2.3.4", 51820, "10.0.0.2", &key, &key, None, None, None).unwrap();
-        assert_eq!(node.tunnel_ip, Ipv4Addr::new(10, 0, 0, 2));
+        assert_eq!(node.tunnel_ip, Some(Ipv4Addr::new(10, 0, 0, 2)));
         assert_eq!(node.mtu, 1420);
         assert_eq!(node.reserved, [0, 0, 0]);
         assert!(build_node("1.2.3.4", 51820, "10.0.0.2", &key, &key, None, Some(&[1, 2]), None).is_err());
@@ -652,4 +757,20 @@ mod tests {
         let OwnedResult::Tunnel(plain) = dec_r else { panic!("expected tunnel payload, got {dec_r:?}") };
         assert_eq!(plain, msg.as_slice());
     }
+    #[test]
+    fn node_from_proxy_peers_ipv6_keepalive() {
+        let key = base64::engine::general_purpose::STANDARD.encode([3u8; 32]);
+        let yaml = format!(
+            "type: wireguard\nname: wg\nserver: 1.2.3.4\nport: 51820\nip: 172.16.0.2/32\nipv6: fd00::2/128\nprivate-key: {key}\npublic-key: {key}\nmtu: 9000\npersistent-keepalive: 25\npeers:\n  - server: 5.6.7.8\n    port: 51821\n    public-key: {key}\n"
+        );
+        let proxy: crate::config::Proxy = serde_yaml::from_str(&yaml).unwrap();
+        let node = node_from_proxy(&proxy).unwrap().unwrap();
+        assert_eq!(node.server, "5.6.7.8");
+        assert_eq!(node.port, 51821);
+        assert_eq!(node.tunnel_ip, Some(Ipv4Addr::new(172, 16, 0, 2)));
+        assert_eq!(node.tunnel_ipv6, Some("fd00::2".parse().unwrap()));
+        assert_eq!(node.keepalive, Some(25));
+        assert_eq!(node.mtu, 9000);
+    }
+
 }

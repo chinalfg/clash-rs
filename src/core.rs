@@ -331,6 +331,9 @@ struct SharedState {
     groups: HashMap<String, ProxyGroup>,
     provider_order: Vec<String>,
     stopped: AtomicBool,
+    /// store-selected 待恢复选择：成员来自尚未后台填充的 provider 时暂存，
+    /// 填充后由 fix_selected 应用；用户手动选择会清除对应项。
+    pending_selected: RwLock<HashMap<String, String>>,
 }
 
 impl SharedState {
@@ -470,8 +473,8 @@ pub struct Core {
     pub health: Arc<HealthStore>,
     /// 域名嗅探配置。
     sniffer: SnifferConfig,
-    /// 配置解析警告（不支持的节点/组/规则）。
-    config_warnings: Vec<String>,
+    /// 配置解析警告（不支持的节点/组/规则）；后台 provider 加载失败也会追加。
+    config_warnings: Arc<RwLock<Vec<String>>>,
     /// 需要健康检查的组：(组名, 探测 URL, 间隔秒)；成员每轮取展开结果。
     health_groups: Vec<(String, String, u64)>,
 }
@@ -523,7 +526,8 @@ fn default_selected(shared: &SharedState) -> HashMap<String, String> {
         .collect()
 }
 
-/// provider 刷新后修正失效的组选择（成员已不存在时回落首成员）。
+/// provider 刷新/填充后修正失效的组选择（成员已不存在时回落首成员），
+/// 并应用 store-selected 待恢复选择（成员已随填充出现时）。
 fn fix_selected(shared: &SharedState, selected: &Arc<RwLock<HashMap<String, String>>>) {
     if let Ok(mut guard) = selected.write() {
         for name in shared.groups.keys() {
@@ -538,6 +542,16 @@ fn fix_selected(shared: &SharedState, selected: &Arc<RwLock<HashMap<String, Stri
                     members.first().cloned().unwrap_or_else(|| "DIRECT".into()),
                 );
             }
+        }
+        if let Ok(mut pending) = shared.pending_selected.write() {
+            pending.retain(|group, node| {
+                if shared.expanded_members(group).contains(node) {
+                    guard.insert(group.clone(), node.clone());
+                    false
+                } else {
+                    true
+                }
+            });
         }
     }
 }
@@ -619,15 +633,18 @@ fn load_provider_once(
     }
 }
 
-/// 启动时加载 provider：http 有 path 缓存先读缓存（返回 background_refresh=true），
-/// 否则同步拉取；失败返回空状态并记警告（interval 刷新可后续补上）。
-fn load_provider_initial(
+/// 启动时本地加载 provider（不做网络请求，启动秒就绪）：
+/// - file/inline：同步读本地内容；
+/// - http 有可解析 path 缓存：先用缓存，后台刷新（background_refresh=true）；
+/// - http 无缓存/缓存不可解析：先空状态（组先空着），后台首拉填充
+///   （needs_fetch=true）。
+fn load_provider_local(
     name: &str,
     pcfg: &ProxyProviderConfig,
     shared: &SharedState,
     selected: &Arc<RwLock<HashMap<String, String>>>,
     warnings: &mut Vec<String>,
-) -> (ProviderState, bool) {
+) -> (ProviderState, bool, bool) {
     if pcfg.kind.eq_ignore_ascii_case("http") {
         if let Some(path) = pcfg.path.as_deref().filter(|p| !p.is_empty()) {
             if let Ok(text) = std::fs::read_to_string(path) {
@@ -637,22 +654,29 @@ fn load_provider_initial(
                         "provider {name} loaded {} nodes from cache {path}",
                         load.proxies.len()
                     );
-                    return (ProviderState::new(name, pcfg, load), true);
+                    return (ProviderState::new(name, pcfg, load), true, false);
                 }
             }
         }
+        tracing::info!("provider {name} has no usable cache, fetching in background");
+        return (
+            ProviderState::new(name, pcfg, crate::provider::ProviderLoad::default()),
+            false,
+            true,
+        );
     }
     match load_provider_once(name, pcfg, shared, selected) {
         Ok(load) => {
             warnings.extend(load.warnings.clone());
             tracing::info!("provider {name} loaded {} nodes", load.proxies.len());
-            (ProviderState::new(name, pcfg, load), false)
+            (ProviderState::new(name, pcfg, load), false, false)
         }
         Err(e) => {
             tracing::warn!("provider {name} load failed: {e}");
             warnings.push(format!("provider「{name}」加载失败：{e}"));
             (
                 ProviderState::new(name, pcfg, crate::provider::ProviderLoad::default()),
+                false,
                 false,
             )
         }
@@ -848,7 +872,7 @@ impl Core {
         // 配置 log-level 启动即生效（此前写死 info，设置页改了又变回去）。
         crate::logs::set_log_level(&cfg.log_level);
         let ipv6 = cfg.ipv6;
-        let mut config_warnings = cfg.warnings.clone();
+        let config_warnings = cfg.warnings.clone();
         let config_echo = build_config_echo(&cfg);
         let store_selected = cfg.profile.store_selected;
         let provider_configs = cfg.proxy_providers.clone();
@@ -894,6 +918,7 @@ impl Core {
             groups,
             provider_order: provider_order.clone(),
             stopped: AtomicBool::new(false),
+            pending_selected: RwLock::new(HashMap::new()),
         });
         shared.rebuild();
         let providers = Arc::new(crate::router::rule_provider::RuleProviderStore::new());
@@ -910,56 +935,143 @@ impl Core {
         }
         let selected = Arc::new(RwLock::new(default_selected(&shared)));
         let health = Arc::new(HealthStore::new());
-        // proxy-providers 同步加载：file/inline 直接读；http 有缓存先用缓存后台刷新，
-        // 无缓存同步拉取（超时 10s，失败警告不阻塞启动超过超时）。
+        let config_warnings = Arc::new(RwLock::new(config_warnings));
+        // proxy-providers 启动只做本地加载（file/inline/缓存），http 无缓存先空组，
+        // 网络拉取全部放后台协调线程，Core::new 不被订阅下载阻塞。
+        // 协调线程按 provider_order 顺序首拉/刷新（provider 经 proxy: 下载可能
+        // 依赖先填充的组），每完成一个就 rebuild 成员并修正组选择。
+        let mut background_jobs: Vec<(String, ProxyProviderConfig, bool, bool)> = Vec::new();
         for name in &provider_order {
             let pcfg = &provider_configs[name];
-            let (state, background_refresh) =
-                load_provider_initial(name, pcfg, &shared, &selected, &mut config_warnings);
+            let (state, background_refresh, needs_fetch) = {
+                let mut warnings = config_warnings.write().expect("warnings mutex");
+                load_provider_local(name, pcfg, &shared, &selected, &mut warnings)
+            };
             if let Ok(mut map) = shared.providers.write() {
                 map.insert(name.clone(), state);
             }
             shared.rebuild();
             fix_selected(&shared, &selected);
-            spawn_provider_threads(
-                name.clone(),
-                pcfg.clone(),
-                shared.clone(),
-                selected.clone(),
-                health.clone(),
-                background_refresh,
-            );
+            if background_refresh || needs_fetch {
+                background_jobs.push((
+                    name.clone(),
+                    pcfg.clone(),
+                    background_refresh,
+                    needs_fetch,
+                ));
+            } else {
+                spawn_provider_threads(
+                    name.clone(),
+                    pcfg.clone(),
+                    shared.clone(),
+                    selected.clone(),
+                    health.clone(),
+                    false,
+                );
+            }
         }
-        // profile.store-selected：读回上次组选择（组与成员仍存在才用）。
+        // profile.store-selected：读回上次组选择；成员来自未填充 provider 时
+        // 暂存 pending，填充后自动恢复。
         if store_selected {
             let saved = load_selected_file(&selected_file_path());
-            if let Ok(mut guard) = selected.write() {
-                for (group, node) in saved {
-                    if shared.expanded_members(&group).contains(&node) {
+            for (group, node) in saved {
+                if shared.expanded_members(&group).contains(&node) {
+                    if let Ok(mut guard) = selected.write() {
                         guard.insert(group, node);
+                    }
+                } else if shared.groups.contains_key(&group) {
+                    if let Ok(mut pending) = shared.pending_selected.write() {
+                        pending.insert(group, node);
                     }
                 }
             }
         }
-        // rule-providers 在 proxy-providers 之后加载，proxy: 字段才能经订阅组下载。
-        {
-            let shared_f = shared.clone();
-            let selected_f = selected.clone();
-            let fetcher: crate::router::rule_provider::ProviderFetcher =
-                Arc::new(move |url: &str, via_name: &str| {
-                    let sel = selected_f.read().map(|s| s.clone()).unwrap_or_default();
-                    let resolved = shared_f.resolve_name(via_name, &sel, None, "", &[]).ok()?;
-                    let mut pcfg = crate::config::ProxyProviderConfig::default();
-                    pcfg.kind = "http".to_string();
-                    pcfg.url = Some(url.to_string());
-                    crate::provider::fetch_http_via_bytes(&pcfg, resolved).ok()
-                });
-            crate::router::rule_provider::load_providers_with_fetcher(
-                &cfg.rule_providers,
-                &providers,
-                &home_dir,
-                Some(fetcher),
-            );
+        // rule-providers 本地阶段同步（inline/file/缓存立即可用），http 下载
+        // 待 proxy-provider 后台填充完成后再启动，避免 proxy: 下载解析到空组。
+        let rule_pending = crate::router::rule_provider::load_providers_local(
+            &cfg.rule_providers,
+            &providers,
+            &home_dir,
+        );
+        if !background_jobs.is_empty() || !rule_pending.is_empty() {
+            let shared_c = shared.clone();
+            let selected_c = selected.clone();
+            let health_c = health.clone();
+            let warnings_c = config_warnings.clone();
+            let providers_c = providers.clone();
+            let home_dir_c = home_dir.clone();
+            std::thread::spawn(move || {
+                for (name, pcfg, background_refresh, needs_fetch) in background_jobs {
+                    if shared_c.stopped.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    match load_provider_once(&name, &pcfg, &shared_c, &selected_c) {
+                        Ok(load) => {
+                            let count = load.proxies.len();
+                            if let Ok(mut warnings) = warnings_c.write() {
+                                warnings.extend(load.warnings.clone());
+                            }
+                            if let Ok(mut map) = shared_c.providers.write() {
+                                map.insert(
+                                    name.clone(),
+                                    ProviderState::new(&name, &pcfg, load),
+                                );
+                            }
+                            shared_c.rebuild();
+                            fix_selected(&shared_c, &selected_c);
+                            tracing::info!(
+                                "provider {name} {}: {count} nodes",
+                                if needs_fetch { "fetched" } else { "refreshed" }
+                            );
+                        }
+                        Err(e) => {
+                            tracing::warn!("provider {name} background load failed: {e}");
+                            if needs_fetch {
+                                if let Ok(mut warnings) = warnings_c.write() {
+                                    warnings
+                                        .push(format!("provider「{name}」加载失败：{e}"));
+                                }
+                            }
+                            let _ = background_refresh;
+                        }
+                    }
+                    // 首拉/刷新完成后再起 interval/health 线程，避免与首拉竞态。
+                    spawn_provider_threads(
+                        name.clone(),
+                        pcfg.clone(),
+                        shared_c.clone(),
+                        selected_c.clone(),
+                        health_c.clone(),
+                        false,
+                    );
+                }
+                // proxy 组已填充，此时启动 rule-provider http 下载。
+                if !rule_pending.is_empty() && !shared_c.stopped.load(Ordering::Relaxed) {
+                    let shared_f = shared_c.clone();
+                    let selected_f = selected_c.clone();
+                    let fetcher: crate::router::rule_provider::ProviderFetcher =
+                        Arc::new(move |url: &str, via_name: &str| {
+                            let sel =
+                                selected_f.read().map(|s| s.clone()).unwrap_or_default();
+                            let resolved =
+                                shared_f.resolve_name(via_name, &sel, None, "", &[]).ok()?;
+                            let mut pcfg = crate::config::ProxyProviderConfig::default();
+                            pcfg.kind = "http".to_string();
+                            pcfg.url = Some(url.to_string());
+                            crate::provider::fetch_http_via_bytes(&pcfg, resolved).ok()
+                        });
+                    crate::router::rule_provider::spawn_rule_downloads(
+                        rule_pending,
+                        &providers_c,
+                        &home_dir_c,
+                        Some(fetcher),
+                    );
+                }
+                // 首拉阶段结束仍未出现的 pending 选择不再保留。
+                if let Ok(mut pending) = shared_c.pending_selected.write() {
+                    pending.clear();
+                }
+            });
         }
         let router = Router::with_providers(cfg.rules.clone(), providers);
         let health_groups = shared
@@ -1354,7 +1466,11 @@ impl Core {
             "proxyGroups": self.shared.groups.len(),
             "rules": self.router.rules().len(),
             "unknownRules": unknown_rules,
-            "warnings": self.config_warnings,
+            "warnings": self
+                .config_warnings
+                .read()
+                .map(|w| w.clone())
+                .unwrap_or_default(),
         })
     }
 
@@ -1410,6 +1526,12 @@ impl Core {
             Proxy::Tuic { .. } => "TuIC",
             Proxy::Wireguard { .. } => "WireGuard",
             Proxy::Cns { .. } => "Cns",
+            Proxy::Anytls { .. } => "AnyTLS",
+            Proxy::Shadowtls { .. } => "ShadowTLS",
+            Proxy::Mieru { .. } => "Mieru",
+            Proxy::Snell { .. } => "Snell",
+            Proxy::Ssh { .. } => "SSH",
+            Proxy::Hysteria { .. } => "Hysteria",
             Proxy::Unsupported { kind, .. } => kind.as_str(),
         };
         let history = match self.health.delay(name) {
@@ -1422,7 +1544,7 @@ impl Core {
             "now": name,
             "history": history,
             "alive": self.health.delay(name).map(|d| d > 0).unwrap_or(true),
-            "udp": matches!(p, Proxy::Cns { udp: true, .. } | Proxy::Shadowsocks { udp: true, .. } | Proxy::Vmess { udp: true, .. } | Proxy::Vless { udp: true, .. } | Proxy::Trojan { udp: true, .. }),
+            "udp": matches!(p, Proxy::Cns { udp: true, .. } | Proxy::Shadowsocks { udp: true, .. } | Proxy::Vmess { udp: true, .. } | Proxy::Vless { udp: true, .. } | Proxy::Trojan { udp: true, .. } | Proxy::Anytls { udp: true, .. } | Proxy::Shadowtls { udp: true, .. } | Proxy::Mieru { udp: true, .. } | Proxy::Snell { udp: true, version: Some(3..=5), .. } | Proxy::Hysteria { .. }),
         })
     }
 
@@ -1613,6 +1735,9 @@ impl Core {
         if !self.shared.expanded_members(group).iter().any(|m| m == node) {
             return false;
         }
+        if let Ok(mut pending) = self.shared.pending_selected.write() {
+            pending.remove(group);
+        }
         let snapshot = match self.selected.write() {
             Ok(mut guard) => {
                 guard.insert(group.to_string(), node.to_string());
@@ -1767,6 +1892,65 @@ rules:
         );
         drop(core);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+#[test]
+    fn slow_http_provider_does_not_block_startup() {
+        use std::io::{Read, Write};
+        // 慢 provider：延迟 2 秒才返回订阅。Core::new 必须秒返回（空组），
+        // 后台填充后节点出现且组选择自动修正到该节点。
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                let body = "proxies:\n  - { name: Slow-1, type: ss, server: 1.1.1.1, port: 8388, cipher: aes-256-gcm, password: p }\n";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/yaml\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        let yaml = format!(
+            r#"
+proxy-providers:
+  sub:
+    type: http
+    url: http://127.0.0.1:{port}/sub.yaml
+proxy-groups:
+  - {{ name: G, type: select, use: [sub] }}
+rules:
+  - MATCH,G
+"#
+        );
+        let cfg = Config::from_str(&yaml).unwrap();
+        let start = std::time::Instant::now();
+        let core = Core::new(cfg, None);
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "Core::new blocked for {elapsed:?}"
+        );
+        // 填充前组为空。
+        assert_eq!(core.proxies_json()["proxies"]["G"]["all"], json!([]));
+        // 后台填充后节点出现。
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+        loop {
+            let all = core.proxies_json()["proxies"]["G"]["all"].clone();
+            if all == json!(["Slow-1"]) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "provider node never appeared, all={all}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert_eq!(core.proxies_json()["proxies"]["G"]["now"], json!("Slow-1"));
+        drop(core);
     }
 
     #[test]

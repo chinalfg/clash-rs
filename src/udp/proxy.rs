@@ -6,14 +6,14 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 use rand::RngCore;
-use shadowsocks_crypto::v2::udp::UdpCipher as Ss2022UdpCipher;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+#[allow(unused_imports)]
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 
 use crate::config::{resolve_host, Proxy};
 use crate::outbound::crypto::{evp_bytes_to_key, hkdf_sha1, CipherKind};
-use crate::outbound::ss2022::{decode_master_key, Ss2022Method};
+use crate::outbound::ss2022::{decode_master_keys, Ss2022Method, Ss2022UdpSession};
 use crate::outbound::{encode_target_addr, Target};
 use crate::udp::UdpSink;
 
@@ -160,61 +160,37 @@ pub async fn spawn_proxy_session(
             ..
         } => {
             if plugin.is_some() {
-                anyhow::bail!("UDP over ss plugin (v2ray-plugin websocket) is not supported");
+                anyhow::bail!("UDP over ss plugin (v2ray-plugin/shadow-tls) is not supported; use udp-over-tcp capable node or TCP");
             }
             if let Some(method) = Ss2022Method::from_name(&cipher) {
-                let master_key = decode_master_key(&password, method.salt_len)?;
+                let psk_list = decode_master_keys(&password, method.salt_len)?;
+                let session = Arc::new(Ss2022UdpSession::new(method, psk_list)?);
                 let server_ip = resolve_host(&server).await?;
                 let udp = Arc::new(
                     crate::net::bind_udp_for(SocketAddr::new(server_ip, port)).await?,
                 );
                 let recv_udp = udp.clone();
+                let recv_session = session.clone();
                 let t = target.clone();
-                let mk = master_key.clone();
                 tokio::spawn(async move {
                     let mut buf = vec![0u8; 65535];
                     while let Ok((n, _)) = recv_udp.recv_from(&mut buf).await {
-                        if n <= method.salt_len + 16 + 16 + 7 {
-                            continue;
-                        }
-                        let salt = &buf[..method.salt_len];
-                        let mut pkt = buf[method.salt_len..n].to_vec();
-                        let Some(sid_bytes) = pkt.get(..8) else { continue };
-                        let sid = u64::from_le_bytes(
-                            sid_bytes.try_into().unwrap_or([0u8; 8]),
-                        );
-                        let dec = Ss2022UdpCipher::new(method.kind, &mk, sid);
-                        if !dec.decrypt_packet(salt, &mut pkt) {
-                            continue;
-                        }
-                        // [session_id 8B][timestamp 8B][target addr][payload]
-                        if let Some((_, off)) = parse_socks_addr(&pkt[16..]) {
-                            sink(wrap_response(&pkt[16 + off..], &t));
+                        match recv_session.decode(&buf[..n]) {
+                            Ok((_src, payload)) => sink(wrap_response(&payload, &t)),
+                            Err(e) => tracing::debug!("ss2022 udp decode failed: {e:#}"),
                         }
                     }
                 });
-                let enc_addr = encode_target_addr(&target);
                 tokio::spawn(async move {
                     while let Some(payload) = rx.recv().await {
-                        let mut salt = vec![0u8; method.salt_len];
-                        rand::thread_rng().fill_bytes(&mut salt);
-                        let sid = rand::thread_rng().next_u64();
-                        let ts = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_secs();
-                        let mut plain = Vec::with_capacity(16 + enc_addr.len() + payload.len());
-                        plain.extend_from_slice(&sid.to_le_bytes());
-                        plain.extend_from_slice(&ts.to_be_bytes());
-                        plain.extend_from_slice(&enc_addr);
-                        plain.extend_from_slice(&payload);
-                        plain.resize(plain.len() + 16, 0);
-                        let c = Ss2022UdpCipher::new(method.kind, &master_key, sid);
-                        c.encrypt_packet(&salt, &mut plain);
-                        let mut out = Vec::with_capacity(salt.len() + plain.len());
-                        out.extend_from_slice(&salt);
-                        out.extend_from_slice(&plain);
-                        let _ = udp.send_to(&out, SocketAddr::new(server_ip, port)).await;
+                        match session.encode(&target, &payload) {
+                            Ok(out) => {
+                                let _ = udp
+                                    .send_to(&out, SocketAddr::new(server_ip, port))
+                                    .await;
+                            }
+                            Err(e) => tracing::debug!("ss2022 udp encode failed: {e:#}"),
+                        }
                     }
                 });
             } else {
@@ -261,29 +237,179 @@ pub async fn spawn_proxy_session(
                 });
             }
         }
-        Proxy::Vless {
-            server,
-            port,
-            uuid,
-            tls,
-            skip_cert_verify,
-            ..
-        } => {
-            // Xray VLESS command 2（无 XUDP/Vision）：UDP 数据在 TCP 流上以
+        Proxy::Vless { ref uuid, .. } => {
+            // Xray VLESS command 2（无 XUDP/Vision）：UDP 数据在传输流上以
             // [2B 长度 BE][载荷] 分帧双向传输，服务端回包同样带长度前缀。
-            let uuid_bytes = crate::outbound::parse_uuid(&uuid)?;
-            let mut stream = crate::outbound::connect_server(
-                &server,
-                port,
-                tls,
-                skip_cert_verify,
-            )
-            .await?;
+            let uuid_bytes = crate::outbound::parse_uuid(uuid)?;
+            let mut stream = crate::outbound::dial_transport(&proxy, None).await?;
             let req = encode_vless_udp_header(&uuid_bytes, &target);
             stream.write_all(&req).await?;
             stream.flush().await?;
-            let mut resp = [0u8; 2];
-            stream.read_exact(&mut resp).await?;
+            let (mut reader, mut writer) = tokio::io::split(stream);
+            let t = target.clone();
+            tokio::spawn(async move {
+                // 响应头 [Version][AddonsLen][Addons] 惰性剥离：服务端可能
+                // 等首个 UDP 包才下发，spawn 期阻塞读会死锁。
+                let mut resp = [0u8; 2];
+                if reader.read_exact(&mut resp).await.is_err() {
+                    return;
+                }
+                if resp[1] > 0 {
+                    let mut addons = vec![0u8; resp[1] as usize];
+                    if reader.read_exact(&mut addons).await.is_err() {
+                        return;
+                    }
+                }
+                let mut len_buf = [0u8; 2];
+                loop {
+                    if reader.read_exact(&mut len_buf).await.is_err() {
+                        break;
+                    }
+                    let len = u16::from_be_bytes(len_buf) as usize;
+                    if len == 0 {
+                        continue;
+                    }
+                    let mut payload = vec![0u8; len];
+                    if reader.read_exact(&mut payload).await.is_err() {
+                        break;
+                    }
+                    sink(wrap_response(&payload, &t));
+                }
+            });
+            tokio::spawn(async move {
+                while let Some(payload) = rx.recv().await {
+                    if payload.is_empty() || payload.len() > 65535 {
+                        continue;
+                    }
+                    let mut frame = Vec::with_capacity(2 + payload.len());
+                    frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+                    frame.extend_from_slice(&payload);
+                    if writer.write_all(&frame).await.is_err()
+                        || writer.flush().await.is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+        }
+        Proxy::Vmess { .. } => {
+            // VMess command 2：每个 chunk 是一个 UDP 数据报（目标在握手头里，
+            // 会话内目标固定，与 mihomo vmess packet conn 语义一致）。
+            let node = crate::outbound::vmess_node(&proxy)
+                .ok_or_else(|| anyhow::anyhow!("vmess node invalid"))?;
+            let conn = if node.network.eq_ignore_ascii_case("xhttp") {
+                crate::outbound::vmess::VmessConn::connect_cmd(&node, &target, 0x02).await?
+            } else {
+                let stream = crate::outbound::dial_transport(&proxy, None).await?;
+                crate::outbound::vmess::VmessConn::connect_over_transport_cmd(
+                    stream, &node, &target, 0x02,
+                )
+                .await?
+            };
+            let (mut writer, mut reader) = conn.into_udp();
+            let t = target.clone();
+            tokio::spawn(async move {
+                loop {
+                    match reader.read_packet().await {
+                        Ok(payload) => sink(wrap_response(&payload, &t)),
+                        Err(e) => {
+                            tracing::debug!("vmess udp read ended: {e:#}");
+                            break;
+                        }
+                    }
+                }
+            });
+            tokio::spawn(async move {
+                while let Some(payload) = rx.recv().await {
+                    if payload.is_empty() {
+                        continue;
+                    }
+                    if let Err(e) = writer.write_packet(&payload).await {
+                        tracing::debug!("vmess udp write failed: {e:#}");
+                        break;
+                    }
+                }
+            });
+        }
+        Proxy::Trojan { ref password, .. } => {
+            // Trojan UDP ASSOCIATE（cmd 3）：双向数据报为
+            // [SOCKS 地址][Length u16][CRLF][Payload]。
+            let stream = crate::outbound::dial_transport(&proxy, None).await?;
+            let stream = crate::outbound::trojan::handshake_cmd(stream, password, &target, 0x03)
+                .await?;
+            let (mut reader, mut writer) = tokio::io::split(stream);
+            let t = target.clone();
+            tokio::spawn(async move {
+                let mut buf: Vec<u8> = Vec::with_capacity(65535);
+                let mut chunk = vec![0u8; 16384];
+                loop {
+                    // 先尝试从缓冲解析完整数据报。
+                    if let Some((_src, head_len, payload_len)) =
+                        crate::outbound::trojan::parse_udp_packet_head(&buf)
+                    {
+                        if buf.len() >= head_len + payload_len {
+                            let payload = buf[head_len..head_len + payload_len].to_vec();
+                            buf.drain(..head_len + payload_len);
+                            sink(wrap_response(&payload, &t));
+                            continue;
+                        }
+                    } else if buf.len() > 512 {
+                        tracing::debug!("trojan udp bad packet head");
+                        break;
+                    }
+                    match reader.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                }
+            });
+            tokio::spawn(async move {
+                while let Some(payload) = rx.recv().await {
+                    if payload.is_empty() || payload.len() > 65535 {
+                        continue;
+                    }
+                    let pkt = crate::outbound::trojan::encode_udp_packet(&target, &payload);
+                    if writer.write_all(&pkt).await.is_err()
+                        || writer.flush().await.is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+        }
+        Proxy::Tuic { .. } => {
+            let node = crate::outbound::tuic::node_from_proxy(&proxy)
+                .ok_or_else(|| anyhow::anyhow!("tuic node invalid"))?;
+            let session = crate::outbound::tuic::connect_udp(&node).await?;
+            spawn_packet_session(session, target, sink, wrap_response, rx);
+        }
+        Proxy::Wireguard { .. } => {
+            let node = crate::outbound::wireguard::node_from_proxy(&proxy)
+                .ok_or_else(|| anyhow::anyhow!("wireguard node invalid"))??;
+            tokio::spawn(async move {
+                while let Some(payload) = rx.recv().await {
+                    match crate::outbound::wireguard::send_udp(&node, &target, &payload).await {
+                        Ok(Some(resp)) => sink(wrap_response(&resp, &target)),
+                        Ok(None) => {}
+                        Err(e) => tracing::debug!("wireguard udp relay failed: {e:#}"),
+                    }
+                }
+            });
+        }
+        Proxy::Anytls { .. } => {
+            // UDP-over-TCP v2：流目标为魔术域名，首包 [0x01][SOCKS 地址]，
+            // 之后双向 [u16be 长度][载荷]（connect 模式）。
+            let node = crate::outbound::anytls_node(&proxy)
+                .ok_or_else(|| anyhow::anyhow!("anytls node invalid"))?;
+            let magic = Target {
+                host: "sp.v2.udp-over-tcp.arpa".to_string(),
+                port: 0,
+            };
+            let mut stream = crate::outbound::anytls::connect(&node, &magic).await?;
+            let mut head = vec![0x01u8];
+            head.extend_from_slice(&encode_target_addr(&target));
+            stream.write_all(&head).await?;
+            stream.flush().await?;
             let (mut reader, mut writer) = tokio::io::split(stream);
             let t = target.clone();
             tokio::spawn(async move {
@@ -319,36 +445,10 @@ pub async fn spawn_proxy_session(
                 }
             });
         }
-        Proxy::Wireguard {
-            server,
-            port,
-            ip,
-            private_key,
-            public_key,
-            preshared_key,
-            reserved,
-            mtu,
-            ..
-        } => {
-            let node = crate::outbound::wireguard::build_node(
-                &server,
-                port,
-                &ip,
-                &private_key,
-                &public_key,
-                preshared_key.as_deref(),
-                reserved.as_deref(),
-                mtu,
-            )?;
-            tokio::spawn(async move {
-                while let Some(payload) = rx.recv().await {
-                    match crate::outbound::wireguard::send_udp(&node, &target, &payload).await {
-                        Ok(Some(resp)) => sink(wrap_response(&resp, &target)),
-                        Ok(None) => {}
-                        Err(e) => tracing::debug!("wireguard udp relay failed: {e:#}"),
-                    }
-                }
-            });
+        Proxy::Shadowtls { .. } => {
+            anyhow::bail!(
+                "UDP over standalone shadowtls is not supported (shadowtls is TCP-only; inner ss UDP needs udp-over-tcp)"
+            );
         }
         Proxy::Cns { .. } => {
             let node = crate::outbound::cns::node_from_proxy(&proxy)
@@ -356,9 +456,142 @@ pub async fn spawn_proxy_session(
             return crate::outbound::cns::spawn_udp_session(node, target, sink, wrap_response)
                 .await;
         }
+        Proxy::Mieru { .. } => {
+            let node = crate::outbound::mieru::node_from_proxy(&proxy)
+                .ok_or_else(|| anyhow::anyhow!("mieru node invalid"))??;
+            let udp = crate::outbound::mieru::connect_udp(&node, &target).await?;
+            spawn_packet_session(udp, target, sink, wrap_response, rx);
+        }
+        Proxy::Snell { .. } => {
+            let node = crate::outbound::snell::node_from_proxy(&proxy)
+                .ok_or_else(|| anyhow::anyhow!("snell node invalid"))??;
+            let udp = crate::outbound::snell::connect_udp(&node).await?;
+            spawn_packet_session(udp, target, sink, wrap_response, rx);
+        }
+        Proxy::Hysteria { .. } => {
+            let node = crate::outbound::hysteria::node_from_proxy(&proxy)
+                .ok_or_else(|| anyhow::anyhow!("hysteria node invalid"))??;
+            let udp = crate::outbound::hysteria::connect_udp(&node).await?;
+            spawn_packet_session(udp, target, sink, wrap_response, rx);
+        }
+        Proxy::Ssh { .. } => {
+            anyhow::bail!(
+                "ssh outbound does not support UDP (direct-tcpip forwarding is TCP only)"
+            );
+        }
         _ => anyhow::bail!("udp over this proxy is not implemented yet"),
     }
     Ok(tx)
+}
+
+/// 通用 UDP packet 会话：单任务同时 poll 出站通道与入站包，避免收发互锁。
+fn spawn_packet_session<U>(
+    mut udp: U,
+    target: Target,
+    sink: UdpSink,
+    wrap_response: WrapResponse,
+    mut rx: mpsc::UnboundedReceiver<Vec<u8>>,
+) where
+    U: PacketUdp + Send + 'static,
+{
+    tokio::spawn(async move {
+        loop {
+            enum Event {
+                Send(Option<Vec<u8>>),
+                Recv(anyhow::Result<(Target, Vec<u8>)>),
+            }
+            let event = std::future::poll_fn(|cx| {
+                if let std::task::Poll::Ready(payload) = rx.poll_recv(cx) {
+                    return std::task::Poll::Ready(Event::Send(payload));
+                }
+                if let std::task::Poll::Ready(result) = udp.poll_recv_packet(cx) {
+                    return std::task::Poll::Ready(Event::Recv(result));
+                }
+                std::task::Poll::Pending
+            })
+            .await;
+            match event {
+                Event::Send(Some(payload)) => {
+                    if payload.is_empty() {
+                        continue;
+                    }
+                    if let Err(e) = udp.send_packet(&target, &payload).await {
+                        tracing::debug!("udp packet session send failed: {e:#}");
+                        break;
+                    }
+                }
+                Event::Send(None) => break,
+                Event::Recv(Ok((_source, payload))) => {
+                    sink(wrap_response(&payload, &target));
+                }
+                Event::Recv(Err(e)) => {
+                    tracing::debug!("udp packet session recv ended: {e:#}");
+                    break;
+                }
+            }
+        }
+    });
+}
+
+impl PacketUdp for crate::outbound::tuic::TuicUdp {
+    async fn send_packet(&mut self, target: &Target, payload: &[u8]) -> anyhow::Result<()> {
+        crate::outbound::tuic::TuicUdp::send_packet(self, target, payload).await
+    }
+    fn poll_recv_packet(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<anyhow::Result<(Target, Vec<u8>)>> {
+        crate::outbound::tuic::TuicUdp::poll_recv_packet(self, cx)
+    }
+}
+
+/// mieru/snell/hysteria/tuic UDP 会话的共同形状。
+trait PacketUdp {
+    fn send_packet(
+        &mut self,
+        target: &Target,
+        payload: &[u8],
+    ) -> impl std::future::Future<Output = anyhow::Result<()>> + Send;
+    fn poll_recv_packet(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<anyhow::Result<(Target, Vec<u8>)>>;
+}
+
+impl PacketUdp for crate::outbound::mieru::MieruUdp {
+    async fn send_packet(&mut self, target: &Target, payload: &[u8]) -> anyhow::Result<()> {
+        crate::outbound::mieru::MieruUdp::send_packet(self, target, payload).await
+    }
+    fn poll_recv_packet(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<anyhow::Result<(Target, Vec<u8>)>> {
+        crate::outbound::mieru::MieruUdp::poll_recv_packet(self, cx)
+    }
+}
+
+impl PacketUdp for crate::outbound::snell::SnellUdp {
+    async fn send_packet(&mut self, target: &Target, payload: &[u8]) -> anyhow::Result<()> {
+        crate::outbound::snell::SnellUdp::send_packet(self, target, payload).await
+    }
+    fn poll_recv_packet(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<anyhow::Result<(Target, Vec<u8>)>> {
+        crate::outbound::snell::SnellUdp::poll_recv_packet(self, cx)
+    }
+}
+
+impl PacketUdp for crate::outbound::hysteria::HyUdp {
+    async fn send_packet(&mut self, target: &Target, payload: &[u8]) -> anyhow::Result<()> {
+        crate::outbound::hysteria::HyUdp::send_packet(self, target, payload).await
+    }
+    fn poll_recv_packet(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<anyhow::Result<(Target, Vec<u8>)>> {
+        crate::outbound::hysteria::HyUdp::poll_recv_packet(self, cx)
+    }
 }
 
 /// 建立 SOCKS5 UDP ASSOCIATE 并返回 TCP 控制连接（持有它保持关联有效）。
@@ -526,4 +759,99 @@ mod tests {
         assert_eq!(got, b"pong");
         server.abort();
     }
+    /// 本地冒烟：sing-box anytls 服务端（127.0.0.1:18443，密码 atpw）+
+    /// UDP echo 127.0.0.1:15353 在跑时手动执行：
+    /// cargo test --lib anytls_udp_singbox_smoke -- --ignored
+    #[tokio::test]
+    #[ignore = "needs local sing-box anytls server + udp echo"]
+    async fn anytls_udp_singbox_smoke() {
+        let proxy: Proxy = serde_yaml::from_str(
+            "type: anytls\nname: at\nserver: 127.0.0.1\nport: 18443\npassword: atpw\nsni: localhost\nskip-cert-verify: true\nudp: true\n",
+        )
+        .unwrap();
+        let target = Target {
+            host: "127.0.0.1".into(),
+            port: 15353,
+        };
+        let (sink_tx, mut sink_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let sink: UdpSink = Arc::new(move |data| {
+            let _ = sink_tx.send(data);
+        });
+        let wrap: WrapResponse = Arc::new(|payload, _t| payload.to_vec());
+        let tx = spawn_proxy_session(proxy, target, sink, wrap).await.unwrap();
+        tx.send(b"ping-udp".to_vec()).unwrap();
+        let resp = tokio::time::timeout(std::time::Duration::from_secs(10), sink_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&resp, b"udp-echo:ping-udp");
+    }
+    /// 本地冒烟（真实服务端，UDP echo 127.0.0.1:18081 回 "echo:<payload>"）：
+    /// xray vmess tls 21007 / trojan tls 21011、sing-box ss2022 21021 / tuic 21023。
+    /// cargo test --lib udp_real_server_smoke -- --ignored
+    async fn udp_echo_smoke(yaml: &str) {
+        let proxy: Proxy = serde_yaml::from_str(yaml).unwrap();
+        let target = Target {
+            host: "127.0.0.1".into(),
+            port: 18081,
+        };
+        let (sink_tx, mut sink_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let sink: UdpSink = Arc::new(move |data| {
+            let _ = sink_tx.send(data);
+        });
+        let wrap: WrapResponse = Arc::new(|payload, _t| payload.to_vec());
+        let tx = spawn_proxy_session(proxy, target, sink, wrap).await.unwrap();
+        tx.send(b"hello-udp".to_vec()).unwrap();
+        let resp = tokio::time::timeout(std::time::Duration::from_secs(10), sink_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&resp, b"echo:hello-udp");
+    }
+
+    #[tokio::test]
+    #[ignore = "needs local xray vmess server + udp echo"]
+    async fn vmess_udp_real_server_smoke() {
+        udp_echo_smoke(
+            "type: vmess\nname: vm\nserver: 127.0.0.1\nport: 21007\nuuid: 2d30816d-c036-4786-a4f4-165a03c47b6b\nalterId: 0\ncipher: auto\ntls: true\nskip-cert-verify: true\nservername: localhost\nudp: true\n",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs local xray trojan server + udp echo"]
+    async fn trojan_udp_real_server_smoke() {
+        udp_echo_smoke(
+            "type: trojan\nname: tr\nserver: 127.0.0.1\nport: 21011\npassword: smoke-test-pwd\nskip-cert-verify: true\nsni: localhost\nudp: true\n",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs local sing-box ss2022 server + udp echo"]
+    async fn ss2022_udp_real_server_smoke() {
+        udp_echo_smoke(
+            "type: ss\nname: ss\nserver: 127.0.0.1\nport: 21021\ncipher: 2022-blake3-aes-128-gcm\npassword: AAAAAAAAAAAAAAAAAAAAAA==\nudp: true\n",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs local sing-box tuic server + udp echo"]
+    async fn tuic_udp_native_real_server_smoke() {
+        udp_echo_smoke(
+            "type: tuic\nname: tu\nserver: 127.0.0.1\nport: 21023\nuuid: 2d30816d-c036-4786-a4f4-165a03c47b6b\npassword: smoke-test-pwd\nalpn: [h3]\nskip-cert-verify: true\nsni: localhost\nudp-relay-mode: native\nudp: true\n",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs local sing-box tuic server + udp echo"]
+    async fn tuic_udp_quic_real_server_smoke() {
+        udp_echo_smoke(
+            "type: tuic\nname: tu\nserver: 127.0.0.1\nport: 21023\nuuid: 2d30816d-c036-4786-a4f4-165a03c47b6b\npassword: smoke-test-pwd\nalpn: [h3]\nskip-cert-verify: true\nsni: localhost\nudp-relay-mode: quic\nudp: true\n",
+        )
+        .await;
+    }
+
 }

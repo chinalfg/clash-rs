@@ -565,6 +565,28 @@ pub fn load_providers_with_fetcher(
     home_dir: &std::path::Path,
     fetcher: Option<ProviderFetcher>,
 ) {
+    let pending = load_providers_local(configs, store, home_dir);
+    spawn_rule_downloads(pending, store, home_dir, fetcher);
+}
+
+/// 待后台下载的 http rule-provider（本地阶段收集，下载阶段启动）。
+pub struct PendingRuleDownload {
+    name: String,
+    cfg: crate::config::RuleProviderConfig,
+    path: Option<std::path::PathBuf>,
+    loaded: bool,
+    interval: Option<u64>,
+}
+
+/// rule-providers 本地阶段（不做网络请求）：inline/file/path 缓存同步载入，
+/// http 待下载项收集返回，由 `spawn_rule_downloads` 后台启动。启动路径用
+/// 本函数保证 Core 构造不被规则集下载阻塞，且 proxy: 下载可等 proxy 组填充。
+pub fn load_providers_local(
+    configs: &HashMap<String, crate::config::RuleProviderConfig>,
+    store: &Arc<RuleProviderStore>,
+    home_dir: &std::path::Path,
+) -> Vec<PendingRuleDownload> {
+    let mut pending = Vec::new();
     for (name, cfg) in configs {
         if cfg.kind.eq_ignore_ascii_case("inline") {
             let text = cfg.payload.join("\n");
@@ -591,32 +613,16 @@ pub fn load_providers_with_fetcher(
         let interval = cfg.interval.filter(|&i| i > 0);
         let is_http = cfg.url.is_some() && !cfg.kind.eq_ignore_ascii_case("file");
         if is_http {
-            // 缓存已命中且未设 interval：不下载（保持旧行为）；否则后台下载/周期刷新。
+            // 缓存已命中且未设 interval：不下载（保持旧行为）；否则待后台下载。
             if loaded && interval.is_none() {
                 continue;
             }
-            let (name, cfg, store, path, fetcher) = (
-                name.clone(),
-                cfg.clone(),
-                store.clone(),
-                path.clone(),
-                fetcher.clone(),
-            );
-            std::thread::spawn(move || {
-                let mut first = true;
-                loop {
-                    // 首轮：缓存未命中立即下载；缓存已命中则等一个 interval 再刷新。
-                    if first && loaded {
-                        // fallthrough to sleep
-                    } else {
-                        refresh_http_provider(&name, &cfg, &store, path.as_deref(), fetcher.as_ref());
-                    }
-                    first = false;
-                    match interval {
-                        Some(secs) => std::thread::sleep(std::time::Duration::from_secs(secs)),
-                        None => break,
-                    }
-                }
+            pending.push(PendingRuleDownload {
+                name: name.clone(),
+                cfg: cfg.clone(),
+                path: path.clone(),
+                loaded,
+                interval,
             });
         } else if let (Some(secs), Some(p)) = (interval, path.clone()) {
             // file 类型 + interval：周期重读文件，失败保留旧数据。
@@ -637,6 +643,43 @@ pub fn load_providers_with_fetcher(
                 }
             });
         }
+    }
+    pending
+}
+
+/// 启动待下载 rule-provider 的后台线程（首轮无缓存立即下载，有缓存等 interval）。
+pub fn spawn_rule_downloads(
+    pending: Vec<PendingRuleDownload>,
+    store: &Arc<RuleProviderStore>,
+    _home_dir: &std::path::Path,
+    fetcher: Option<ProviderFetcher>,
+) {
+    for item in pending {
+        let PendingRuleDownload {
+            name,
+            cfg,
+            path,
+            loaded,
+            interval,
+        } = item;
+        let store = store.clone();
+        let fetcher = fetcher.clone();
+        std::thread::spawn(move || {
+            let mut first = true;
+            loop {
+                // 首轮：缓存未命中立即下载；缓存已命中则等一个 interval 再刷新。
+                if first && loaded {
+                    // fallthrough to sleep
+                } else {
+                    refresh_http_provider(&name, &cfg, &store, path.as_deref(), fetcher.as_ref());
+                }
+                first = false;
+                match interval {
+                    Some(secs) => std::thread::sleep(std::time::Duration::from_secs(secs)),
+                    None => break,
+                }
+            }
+        });
     }
 }
 

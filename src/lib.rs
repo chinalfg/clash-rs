@@ -139,8 +139,13 @@ pub fn run_standalone(yaml: &str) -> anyhow::Result<()> {
         if let Some(state) = &core.dns_state {
             state.set_core(Arc::downgrade(&core));
         }
-        core.spawn_health_checks();
         let (shutdown, rx) = watch::channel(false);
+        // controller 先于入站/TUN 启动并同步监听：App 以 /version 判就绪，
+        // provider 后台填充不阻塞控制接口（启动秒就绪）。
+        if let Some(addr) = controller {
+            controller::spawn(&addr, secret, core.clone(), shutdown.subscribe())?;
+        }
+        core.spawn_health_checks();
 
         let listener = bind_listener(bind_host, mixed_port, ipv6).await?;
         tracing::info!("dance-rs listening on {bind_host}:{mixed_port} (ipv6={ipv6})");
@@ -158,9 +163,6 @@ pub fn run_standalone(yaml: &str) -> anyhow::Result<()> {
             std::mem::forget(tun_tx);
         }
 
-        if let Some(addr) = controller {
-            controller::spawn(&addr, secret, core.clone(), shutdown.subscribe())?;
-        }
         tracing::info!("dance-rs ready (v{})", env!("CARGO_PKG_VERSION"));
         std::future::pending::<()>().await;
         #[allow(unreachable_code)]

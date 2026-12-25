@@ -1,6 +1,6 @@
 [package]
 name = "dance-rs"
-version = "0.5.23"
+version = "0.5.24"
 edition = "2021"
 description = "A Clash-compatible proxy core written in Rust"
 license = "GPL-3.0-only"
@@ -10,7 +10,7 @@ members = ["vendor/meta-config", "vendor/meta-protocol"]
 resolver = "2"
 
 [workspace.package]
-version = "0.5.23"
+version = "0.5.24"
 edition = "2024"
 rust-version = "1.93"
 license = "GPL-3.0-only"
@@ -105,6 +105,15 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 # 用户态 TCP/IP 栈（TUN 与 WireGuard 隧道内的 TCP/UDP 流量）
 smoltcp = { version = "0.14", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-tcp-cubic", "socket-udp"] }
 
+# XHTTP 传输（HTTP/2）
+h2 = "0.4"
+
+# Snell 密钥派生（Argon2id）
+argon2 = "0.6"
+
+# SSH 出站（direct-tcpip 转发；ring 后端与 rustls 共用，避免 aws-lc 原生构建）
+russh = { version = "0.67", default-features = false, features = ["ring", "flate2", "cipher-aes-cbc", "cipher-aes-ctr", "cipher-aes-gcm", "kex-dh", "kex-ecdh", "key-ecdsa", "key-rsa", "key-encryption", "hash-sha1"] }
+
 # utilities
 libc = "0.2"
 regex = "1"
@@ -115,6 +124,9 @@ bytes = "1"
 # Android JNI 绑定（仅 Android 目标需要）
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.21"
+
+[dev-dependencies]
+rcgen = "0.14"
 
 [patch.crates-io]
 boring-sys = { path = "vendor/boring-sys" }

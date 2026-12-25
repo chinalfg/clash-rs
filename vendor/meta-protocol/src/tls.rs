@@ -482,13 +482,24 @@ fn build_connector(
     reality: bool,
     session_key: Option<ContextKey>,
 ) -> Result<SslConnector> {
+    build_connector_max(profile, alpn, verify, reality, session_key, false)
+}
+
+fn build_connector_max(
+    profile: &BrowserProfile,
+    alpn: &[String],
+    verify: bool,
+    reality: bool,
+    session_key: Option<ContextKey>,
+    max_tls12: bool,
+) -> Result<SslConnector> {
     let mut builder = SslConnector::builder(SslMethod::tls())?;
     builder.set_min_proto_version(Some(if reality {
         SslVersion::TLS1_3
     } else {
         SslVersion::TLS1_2
     }))?;
-    builder.set_max_proto_version(Some(SslVersion::TLS1_3))?;
+    builder.set_max_proto_version(Some(if max_tls12 { SslVersion::TLS1_2 } else { SslVersion::TLS1_3 }))?;
     builder.set_cipher_list(profile.tls.cipher_list)?;
     builder.set_curves_list(profile.tls.curves)?;
     builder.set_sigalgs_list(profile.tls.sigalgs)?;
@@ -755,6 +766,231 @@ impl SecureConnector {
         }
         Ok(RecordStream::tls(tls, guard))
     }
+}
+
+/// TLS 握手结果信息（协商出的 ALPN 与是否 TLS 1.3）。
+#[derive(Clone, Debug, Default)]
+pub struct HandshakeInfo {
+    pub alpn: Option<String>,
+    pub tls13: bool,
+}
+
+impl SecureConnector {
+    /// 建立 TLS 并返回协商信息（XHTTP 按 ALPN 选择 HTTP/1.1 或 HTTP/2）。
+    pub async fn connect_with_info(
+        &self,
+        stream: BoxStream,
+        config: &TlsConnectConfig,
+    ) -> Result<(BoxStream, HandshakeInfo)> {
+        if config.reality.is_some() {
+            let record = self.connect_xtls(stream, config).await?;
+            let info = HandshakeInfo {
+                alpn: record.alpn().map(str::to_string),
+                tls13: record.tls13(),
+            };
+            return Ok((Box::new(record), info));
+        }
+        let (ssl, _selected) = configure_ssl(config, &self.clock)?;
+        let tls = tokio_boring::SslStreamBuilder::new(ssl, stream)
+            .connect()
+            .await
+            .map_err(|error| anyhow::anyhow!("TLS handshake failed: {error}"))?;
+        let info = HandshakeInfo {
+            alpn: tls
+                .ssl()
+                .selected_alpn_protocol()
+                .map(|p| String::from_utf8_lossy(p).into_owned()),
+            tls13: tls.ssl().version_str() == "TLSv1.3",
+        };
+        Ok((Box::new(tls), info))
+    }
+}
+
+struct SessionIdHmacState {
+    password: Vec<u8>,
+    succeeded: std::sync::atomic::AtomicBool,
+}
+
+/// 回调 state 的所有权守卫（指针只在 BoringSSL 回调中解引用，握手 future 可跨线程）。
+struct SessionIdHmacGuard(*mut SessionIdHmacState);
+// SAFETY: state 由 guard 独占，回调只读 password 并原子写 succeeded。
+unsafe impl Send for SessionIdHmacGuard {}
+
+extern "C" fn session_id_hmac_callback(
+    _ssl: *mut boring_sys::SSL,
+    msg: *mut u8,
+    msg_len: usize,
+    arg: *mut std::ffi::c_void,
+) -> i32 {
+    // ShadowTLS v3：SessionID 前 28 字节随机（BoringSSL 已生成），
+    // 后 4 字节为 HMAC-SHA1(password, ClientHello) 前 4 字节，
+    // 计算时后 4 字节清零。msg 为握手消息（含 4 字节握手头，不含记录头），
+    // 回调在 transcript 计算前修改，故 Finished 校验不受影响。
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if arg.is_null() || msg.is_null() || msg_len < 39 + 32 {
+            return false;
+        }
+        // SAFETY: BoringSSL 提供可变 ClientHello 缓冲区；arg 指向调用方保活的 state。
+        let hello = unsafe { std::slice::from_raw_parts_mut(msg, msg_len) };
+        if hello[0] != 1 || hello[38] != 32 {
+            return false;
+        }
+        // SAFETY: arg 在 SSL 对象存活期间有效（调用方 guard 保证）。
+        let state = unsafe { &*(arg.cast::<SessionIdHmacState>()) };
+        hello[39 + 28..39 + 32].fill(0);
+        use hmac::{Hmac, Mac};
+        let Ok(mut mac) = <Hmac<sha1::Sha1> as Mac>::new_from_slice(&state.password) else {
+            return false;
+        };
+        mac.update(hello);
+        let tag = mac.finalize().into_bytes();
+        hello[39 + 28..39 + 32].copy_from_slice(&tag[..4]);
+        state
+            .succeeded
+            .store(true, std::sync::atomic::Ordering::Release);
+        true
+    }));
+    if matches!(result, Ok(true)) {
+        1
+    } else {
+        0
+    }
+}
+
+/// 只做 TLS 握手、随后丢弃 TLS 栈（ShadowTLS 握手后切换为记录级封装）。
+///
+/// 调用方传入可克隆的记录包装流并保留一份克隆，握手后继续使用克隆读写
+/// 原始记录。`session_id_hmac_password` 给出时按 ShadowTLS v3 注入
+/// SessionID HMAC；`max_tls12` 时只提供 TLS 1.2（ShadowTLS v1）。
+/// 不使用 session 缓存/恢复，保证 SessionID 每次新鲜随机。
+pub async fn connect_handshake<S>(
+    stream: S,
+    config: &TlsConnectConfig,
+    clock: &Arc<Clock>,
+    max_tls12: bool,
+    session_id_hmac_password: Option<&[u8]>,
+    alpn_override: Option<&[String]>,
+) -> Result<HandshakeInfo>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
+{
+    ensure!(config.reality.is_none(), "connect_handshake does not support REALITY");
+    let selected = config.fingerprint.resolve();
+    let profile = if selected == TlsFingerprint::Randomized {
+        randomized_profile()
+    } else {
+        profile(selected)
+    };
+    let alpn = match alpn_override {
+        // Some(空) 表示显式不发送 ALPN（区别于未配置时用 profile 默认）。
+        Some(list) => list.to_vec(),
+        None if config.alpn.is_empty() => profile
+            .default_alpn
+            .iter()
+            .map(|v| (*v).to_owned())
+            .collect::<Vec<_>>(),
+        None => config.alpn.clone(),
+    };
+    let connector = build_connector_max(
+        &profile,
+        &alpn,
+        config.verify_cert,
+        false,
+        None,
+        max_tls12,
+    )?;
+    let mut configured = connector.configure()?;
+    configured.set_verify_hostname(config.verify_cert);
+    let mut ssl = configured.into_ssl(&config.server_name)?;
+    // ALPS/ECH 等 profile 细节与 configure_ssl 保持一致的最小集：
+    // 这里只补 key shares 与 sigalgs，避免 ClientHello 形态退化。
+    // SAFETY: ssl 有效，指针在调用期间有效。
+    unsafe {
+        ensure!(
+            boring_sys::SSL_set1_client_key_shares(
+                ssl.as_ptr(),
+                profile.tls.key_shares.as_ptr(),
+                profile.tls.key_shares.len()
+            ) == 1,
+            "cannot configure TLS key shares"
+        );
+        ensure!(
+            boring_sys::SSL_set1_tls13_cipher_order(
+                ssl.as_ptr(),
+                profile.tls.tls13_ciphers.as_ptr(),
+                profile.tls.tls13_ciphers.len()
+            ) == 1,
+            "cannot configure TLS 1.3 cipher order"
+        );
+        ensure!(
+            boring_sys::SSL_set1_delegated_credential_sigalgs(
+                ssl.as_ptr(),
+                profile.tls.delegated_credential_sigalgs.as_ptr(),
+                profile.tls.delegated_credential_sigalgs.len()
+            ) == 1,
+            "cannot configure delegated credential algorithms"
+        );
+        boring_sys::SSL_set_record_size_limit(ssl.as_ptr(), profile.tls.record_size_limit);
+        if !profile.tls.extension_order.is_empty() {
+            ensure!(
+                boring_sys::SSL_set1_extension_order(
+                    ssl.as_ptr(),
+                    profile.tls.extension_order.as_ptr(),
+                    profile.tls.extension_order.len()
+                ) == 1,
+                "cannot configure ClientHello extension order"
+            );
+        }
+    }
+    ssl.set_enable_ech_grease(profile.tls.ech_grease);
+    if let Some(now) = clock.unix_seconds() {
+        ssl.verify_param_mut().set_time(now as _);
+    }
+    // guard 必须比 ssl/tls 活得久：先声明，后析构。
+    let state = session_id_hmac_password.map(|pw| {
+        SessionIdHmacGuard(Box::into_raw(Box::new(SessionIdHmacState {
+            password: pw.to_vec(),
+            succeeded: std::sync::atomic::AtomicBool::new(false),
+        })))
+    });
+    if let Some(guard) = &state {
+        let state_ptr = guard.0;
+        // SAFETY: ssl 有效；state 由下方 guard 在 tls 析构后释放。
+        unsafe {
+            let ctx = boring_sys::SSL_get_SSL_CTX(ssl.as_ptr());
+            ensure!(!ctx.is_null(), "SSL context missing");
+            boring_sys::SSL_CTX_set_client_hello_cb(
+                ctx,
+                Some(session_id_hmac_callback),
+                state_ptr.cast(),
+            );
+        }
+    }
+    let tls = tokio_boring::SslStreamBuilder::new(ssl, stream)
+        .connect()
+        .await
+        .map_err(|error| anyhow::anyhow!("TLS handshake failed: {error}"));
+    let info = match &tls {
+        Ok(tls) => HandshakeInfo {
+            alpn: tls
+                .ssl()
+                .selected_alpn_protocol()
+                .map(|p| String::from_utf8_lossy(p).into_owned()),
+            tls13: tls.ssl().version_str() == "TLSv1.3",
+        },
+        Err(_) => HandshakeInfo::default(),
+    };
+    let result = tls.map(|_| info);
+    drop(result.as_ref().map(|_| ()));
+    if let Some(guard) = state {
+        // SAFETY: tls 已析构，回调不会再被调用；state 为上方 Box::into_raw。
+        let state = unsafe { Box::from_raw(guard.0) };
+        ensure!(
+            state.succeeded.load(std::sync::atomic::Ordering::Acquire),
+            "ShadowTLS v3 SessionID injection failed"
+        );
+    }
+    result
 }
 
 pub async fn connect(
