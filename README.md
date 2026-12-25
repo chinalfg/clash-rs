@@ -2,7 +2,7 @@
 
 一个轻量的纯 Rust 代理内核，兼容 Clash 配置。可以直接在 Linux 上跑命令行，也能嵌进 Android 应用，通过 VpnService 接管整机流量。
 
-当前版本 **0.5.20**，在 Mihomo Proxy 中以 **Dance RS+Smart+钉钉直连** 作为唯一预置内核分发。
+当前版本 **0.5.21**，在 Mihomo Proxy 中以 **Dance RS+Smart+钉钉直连** 作为唯一预置内核分发。
 
 ## 它有什么不一样
 

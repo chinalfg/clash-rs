@@ -5,6 +5,7 @@
 
 use std::collections::VecDeque;
 use std::io::Write;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use tokio::sync::broadcast;
@@ -148,15 +149,79 @@ fn detect_level(line: &str) -> &'static str {
     "info"
 }
 
-/// 初始化 tracing：fmt 输出进日志缓冲。重复调用安全（try_init）。
+/// 当前日志级别（mihomo 语义）：0 silent / 1 error / 2 warning / 3 info / 4 debug。
+static LOG_LEVEL: AtomicUsize = AtomicUsize::new(3);
+
+fn parse_level(level: &str) -> Option<usize> {
+    match level.trim().to_ascii_lowercase().as_str() {
+        "silent" | "off" => Some(0),
+        "error" => Some(1),
+        "warning" | "warn" => Some(2),
+        "info" => Some(3),
+        "debug" | "trace" => Some(4),
+        _ => None,
+    }
+}
+
+/// 设置日志级别（配置 log-level 与 PATCH /configs 共用），非法值忽略。
+/// 返回是否生效。
+pub fn set_log_level(level: &str) -> bool {
+    match parse_level(level) {
+        Some(v) => {
+            LOG_LEVEL.store(v, Ordering::Relaxed);
+            true
+        }
+        None => false,
+    }
+}
+
+/// 当前日志级别名（mihomo 写法，供 /configs 返回）。
+pub fn current_log_level() -> &'static str {
+    match LOG_LEVEL.load(Ordering::Relaxed) {
+        0 => "silent",
+        1 => "error",
+        2 => "warning",
+        4 => "debug",
+        _ => "info",
+    }
+}
+
+/// 动态级别过滤层：每次事件按 LOG_LEVEL 判断，PATCH 改级别立即生效。
+struct DynamicLevel;
+
+impl<S: tracing::Subscriber> tracing_subscriber::layer::Filter<S> for DynamicLevel {
+    fn enabled(
+        &self,
+        metadata: &tracing::Metadata<'_>,
+        _ctx: &tracing_subscriber::layer::Context<'_, S>,
+    ) -> bool {
+        let rank = match *metadata.level() {
+            tracing::Level::ERROR => 1,
+            tracing::Level::WARN => 2,
+            tracing::Level::INFO => 3,
+            tracing::Level::DEBUG | tracing::Level::TRACE => 4,
+        };
+        rank <= LOG_LEVEL.load(Ordering::Relaxed)
+    }
+}
+
+/// 初始化 tracing：fmt 输出进日志缓冲，级别由配置 log-level 动态控制。
+/// 重复调用安全（try_init）。RUST_LOG 若设置则作为初始级别（配置加载后覆盖）。
 pub fn init_tracing() {
-    let _ = tracing_subscriber::fmt()
-        .with_ansi(false)
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+    if let Ok(env) = std::env::var("RUST_LOG") {
+        // 只认纯级别词（如 RUST_LOG=debug）；复杂过滤表达式忽略，默认 info。
+        let _ = set_log_level(&env);
+    }
+    use tracing_subscriber::layer::SubscriberExt;
+    use tracing_subscriber::Layer as _;
+    use tracing_subscriber::util::SubscriberInitExt;
+    let _ = tracing_subscriber::registry()
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_ansi(false)
+                .with_writer(LogMakeWriter)
+                .with_filter(DynamicLevel),
         )
-        .with_writer(LogMakeWriter)
         .try_init();
 }
 
@@ -173,5 +238,19 @@ mod tests {
         assert!(infos.iter().any(|l| l.payload == "i1"));
         assert!(infos.iter().any(|l| l.payload == "e1"));
         assert!(!infos.iter().any(|l| l.payload == "d1"));
+    }
+
+    #[test]
+    fn set_and_current_log_level() {
+        assert!(set_log_level("error"));
+        assert_eq!(current_log_level(), "error");
+        assert!(set_log_level("Warning"));
+        assert_eq!(current_log_level(), "warning");
+        assert!(set_log_level("silent"));
+        assert_eq!(current_log_level(), "silent");
+        assert!(!set_log_level("bogus"));
+        assert_eq!(current_log_level(), "silent");
+        assert!(set_log_level("info"));
+        assert_eq!(current_log_level(), "info");
     }
 }

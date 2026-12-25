@@ -325,6 +325,11 @@ pub struct Core {
     mode: Arc<RwLock<String>>,
     /// mixed 端口（供 /configs 使用）。
     mixed_port: u16,
+    port: u16,
+    socks_port: u16,
+    bind_address: Option<String>,
+    tun_enable: bool,
+    tun_stack: Option<String>,
     allow_lan: bool,
     /// 是否启用 IPv6 双栈（/configs 与设置页开关）。
     ipv6: AtomicBool,
@@ -356,6 +361,8 @@ pub struct ConnMeta {
 
 impl Core {
     pub fn new(cfg: Config, dns_state: Option<Arc<DnsState>>) -> Self {
+        // 配置 log-level 启动即生效（此前写死 info，设置页改了又变回去）。
+        crate::logs::set_log_level(&cfg.log_level);
         let ipv6 = cfg.ipv6;
         let config_warnings = cfg.warnings.clone();
         let mut proxies: HashMap<String, Proxy> = cfg
@@ -431,6 +438,11 @@ impl Core {
             selected: Arc::new(RwLock::new(selected)),
             mode: Arc::new(RwLock::new(cfg.mode)),
             mixed_port: cfg.mixed_port,
+            port: cfg.port,
+            socks_port: cfg.socks_port,
+            bind_address: cfg.bind_address.clone(),
+            tun_enable: cfg.tun.as_ref().map(|t| t.enable).unwrap_or(false),
+            tun_stack: cfg.tun.as_ref().and_then(|t| t.stack.clone()),
             allow_lan: cfg.allow_lan,
             ipv6: AtomicBool::new(ipv6),
             dns_state,
@@ -744,13 +756,13 @@ impl Core {
         json!({
             "mode": self.mode.read().map(|m| m.clone()).unwrap_or_else(|_| "rule".into()),
             "mixed-port": self.mixed_port,
-            "port": 0,
-            "socks-port": 0,
+            "port": self.port,
+            "socks-port": self.socks_port,
             "allow-lan": self.allow_lan,
-            "log-level": "info",
+            "log-level": crate::logs::current_log_level(),
             "ipv6": self.ipv6.load(Ordering::Relaxed),
-            "bind-address": if self.allow_lan { "*" } else { "127.0.0.1" },
-            "tun": {"enable": true, "stack": "system"}
+            "bind-address": self.bind_address.clone().unwrap_or_else(|| if self.allow_lan { "*".into() } else { "127.0.0.1".into() }),
+            "tun": {"enable": self.tun_enable, "stack": self.tun_stack.clone().unwrap_or_else(|| "system".into())}
         })
     }
 
@@ -789,6 +801,9 @@ impl Core {
     pub fn apply_config_patch(&self, patch: &Value) {
         if let Some(ipv6) = patch.get("ipv6").and_then(|v| v.as_bool()) {
             self.ipv6.store(ipv6, Ordering::Relaxed);
+        }
+        if let Some(level) = patch.get("log-level").and_then(|v| v.as_str()) {
+            crate::logs::set_log_level(level);
         }
         if let Some(mode) = patch.get("mode").and_then(|v| v.as_str()) {
             let m = mode.to_ascii_lowercase();

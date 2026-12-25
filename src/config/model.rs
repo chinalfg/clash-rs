@@ -13,6 +13,15 @@ pub struct Config {
     /// 混合代理端口（同时提供 HTTP 与 SOCKS5）。
     #[serde(alias = "mixed-port")]
     pub mixed_port: u16,
+    /// HTTP 代理端口（仅记录供 /configs 返回，入站走 mixed-port）。
+    #[serde(default)]
+    pub port: u16,
+    /// SOCKS5 端口（仅记录供 /configs 返回，入站走 mixed-port）。
+    #[serde(alias = "socks-port", default)]
+    pub socks_port: u16,
+    /// 监听绑定地址（bind-address），未配置时按 allow-lan 推导。
+    #[serde(alias = "bind-address", default)]
+    pub bind_address: Option<String>,
     /// 是否允许局域网访问。
     #[serde(alias = "allow-lan")]
     pub allow_lan: bool,
@@ -21,6 +30,9 @@ pub struct Config {
     pub ipv6: bool,
     /// 运行模式（rule / global / direct），第一版按 rule 处理。
     pub mode: String,
+    /// 日志级别（silent / error / warning / info / debug，mihomo 语义）。
+    #[serde(alias = "log-level", default = "default_log_level")]
+    pub log_level: String,
     /// 出站代理节点（未知协议降级为 Unsupported，不阻塞整份配置加载）。
     #[serde(default, deserialize_with = "deserialize_proxies")]
     pub proxies: Vec<Proxy>,
@@ -65,6 +77,9 @@ pub(crate) fn push_config_warning(msg: String) {
 #[serde(default)]
 pub struct TunConfig {
     pub enable: bool,
+    /// TUN 协议栈（system/gvisor/mixed/mips 等，记录供 /configs 返回）。
+    #[serde(default)]
+    pub stack: Option<String>,
     #[serde(alias = "file-descriptor")]
     pub file_descriptor: Option<i32>,
 }
@@ -284,13 +299,21 @@ impl SnifferConfig {
     }
 }
 
+fn default_log_level() -> String {
+    "info".to_string()
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
             mixed_port: 7890,
+            port: 0,
+            socks_port: 0,
+            bind_address: None,
             allow_lan: false,
             ipv6: false,
             mode: "rule".to_string(),
+            log_level: default_log_level(),
             proxies: Vec::new(),
             proxy_groups: Vec::new(),
             rules: Vec::new(),
