@@ -499,6 +499,11 @@ pub enum Proxy {
         password: String,
         #[serde(default)]
         udp: bool,
+        /// SIP003 插件名，目前支持 v2ray-plugin（websocket 模式）。
+        #[serde(default)]
+        plugin: Option<String>,
+        #[serde(alias = "plugin-opts", default)]
+        plugin_opts: Option<PluginOpts>,
     },
     /// SOCKS5 上游代理。
     #[serde(rename = "socks5")]
@@ -824,6 +829,19 @@ pub struct HttpOpts {
     pub path: Vec<String>,
     #[serde(default, deserialize_with = "de_headers_multi")]
     pub headers: std::collections::HashMap<String, Vec<String>>,
+}
+
+/// Shadowsocks plugin-opts（v2ray-plugin websocket 模式）。
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct PluginOpts {
+    pub mode: Option<String>,
+    pub host: Option<String>,
+    pub path: Option<String>,
+    pub tls: bool,
+    pub mux: bool,
+    #[serde(alias = "skip-cert-verify")]
+    pub skip_cert_verify: bool,
 }
 
 /// WebSocket 传输选项（VMess / VLESS over ws）。
@@ -2183,6 +2201,38 @@ proxies:
                 assert_eq!(ws_opts.as_ref().unwrap().headers.get("Host").map(String::as_str), Some("cdn.example.com"));
             }
             other => panic!("expected Vmess, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn ss_plugin_opts_parse() {
+        let yaml = r#"
+proxies:
+  - name: cf-ss
+    type: ss
+    server: 1.2.3.4
+    port: 443
+    cipher: aes-128-gcm
+    password: pw
+    plugin: v2ray-plugin
+    plugin-opts:
+      mode: websocket
+      host: example.com
+      path: /ss
+      tls: true
+      mux: false
+"#;
+        let cfg: Config = serde_yaml::from_str(yaml).unwrap();
+        match &cfg.proxies[0] {
+            Proxy::Shadowsocks { plugin, plugin_opts, .. } => {
+                assert_eq!(plugin.as_deref(), Some("v2ray-plugin"));
+                let o = plugin_opts.as_ref().unwrap();
+                assert_eq!(o.mode.as_deref(), Some("websocket"));
+                assert_eq!(o.host.as_deref(), Some("example.com"));
+                assert_eq!(o.path.as_deref(), Some("/ss"));
+                assert!(o.tls && !o.mux);
+            }
+            other => panic!("expected Shadowsocks, got {other:?}"),
         }
     }
 }

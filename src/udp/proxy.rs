@@ -156,8 +156,12 @@ pub async fn spawn_proxy_session(
             port,
             cipher,
             password,
+            plugin,
             ..
         } => {
+            if plugin.is_some() {
+                anyhow::bail!("UDP over ss plugin (v2ray-plugin websocket) is not supported");
+            }
             if let Some(method) = Ss2022Method::from_name(&cipher) {
                 let master_key = decode_master_key(&password, method.salt_len)?;
                 let server_ip = resolve_host(&server).await?;

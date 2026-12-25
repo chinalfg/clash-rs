@@ -13,12 +13,22 @@ use super::Target;
 /// SS AEAD 单个 chunk 的最大明文长度（长度字段为 2 字节，最高两位有约定语义）。
 const MAX_CHUNK: usize = 0x3FFF;
 
+/// v2ray-plugin websocket 传输参数（mux 仅支持 false）。
+#[derive(Debug, Clone)]
+pub struct SsPlugin {
+    pub host: String,
+    pub path: String,
+    pub tls: bool,
+    pub skip_cert_verify: bool,
+}
+
 /// Shadowsocks 节点连接参数。
 pub struct SsNode {
     pub server: String,
     pub port: u16,
     pub cipher: CipherKind,
     pub password: String,
+    pub plugin: Option<SsPlugin>,
 }
 
 /// 一个方向（加密或解密）的 AEAD 状态。
@@ -44,10 +54,34 @@ impl SsConn {
 
     /// 在已有流上建 SS 隧道（relay 链式转发用）。
     pub async fn connect_over(
-        mut stream: meta_protocol::BoxStream,
+        stream: meta_protocol::BoxStream,
         node: &SsNode,
         target: &Target,
     ) -> anyhow::Result<Self> {
+        // v2ray-plugin websocket：先（可选 TLS +）WS 握手，再在 WS 字节流上跑 SS AEAD。
+        let mut stream: meta_protocol::BoxStream = if let Some(plugin) = &node.plugin {
+            let base: meta_protocol::BoxStream = if plugin.tls {
+                Box::new(
+                    super::tls::connect_any(stream, &plugin.host, plugin.skip_cert_verify)
+                        .await?,
+                )
+            } else {
+                stream
+            };
+            let mut ws_opts = meta_config::WsOptions {
+                path: plugin.path.clone(),
+                ..Default::default()
+            };
+            ws_opts
+                .headers
+                .insert("Host".to_string(), plugin.host.clone());
+            let authority = format!("{}:{}", plugin.host, node.port);
+            let (ws, _) =
+                meta_protocol::websocket::connect(base, &authority, &ws_opts, &[]).await?;
+            ws
+        } else {
+            stream
+        };
 
         let key_len = node.cipher.key_len();
         let master_key = evp_bytes_to_key(node.password.as_bytes(), key_len);
@@ -68,6 +102,8 @@ impl SsConn {
         };
         let first_chunk = encrypt_chunk(node.cipher, &mut enc, &addr);
         stream.write_all(&first_chunk).await?;
+        // WebSocket 流的写入会先暂存成帧，必须 flush 才会真正发出。
+        stream.flush().await?;
 
         Ok(Self {
             stream,
@@ -104,6 +140,7 @@ impl SsConn {
                 }
                 let chunk = encrypt_chunk(cipher, &mut enc, &buf[..n]);
                 ss_w.write_all(&chunk).await?;
+                ss_w.flush().await?;
                 crate::core::TRAFFIC.add_up(n as u64);
             }
             ss_w.shutdown().await?;

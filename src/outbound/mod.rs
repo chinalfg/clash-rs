@@ -23,7 +23,41 @@ use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 
-use crate::config::Proxy;
+use crate::config::{PluginOpts, Proxy};
+
+/// 校验 ss plugin 配置并转成出站参数。仅支持 v2ray-plugin websocket、mux:false。
+pub fn ss_plugin(
+    plugin: &Option<String>,
+    opts: &Option<PluginOpts>,
+    server: &str,
+) -> anyhow::Result<Option<shadowsocks::SsPlugin>> {
+    let Some(name) = plugin.as_deref().map(str::trim).filter(|v| !v.is_empty()) else {
+        return Ok(None);
+    };
+    if !name.eq_ignore_ascii_case("v2ray-plugin") {
+        anyhow::bail!("unsupported ss plugin: {name} (only v2ray-plugin websocket)");
+    }
+    let opts = opts.clone().unwrap_or_default();
+    let mode = opts.mode.as_deref().unwrap_or("websocket");
+    if !mode.eq_ignore_ascii_case("websocket") {
+        anyhow::bail!("unsupported v2ray-plugin mode: {mode} (only websocket)");
+    }
+    if opts.mux {
+        anyhow::bail!("v2ray-plugin mux:true is not supported (set mux: false)");
+    }
+    Ok(Some(shadowsocks::SsPlugin {
+        host: opts
+            .host
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| server.to_string()),
+        path: opts
+            .path
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| "/".to_string()),
+        tls: opts.tls,
+        skip_cert_verify: opts.skip_cert_verify,
+    }))
+}
 
 /// 目标地址（可能是域名或 IP）。
 #[derive(Debug, Clone)]
@@ -511,9 +545,14 @@ async fn connect_encrypted_via(
             port,
             cipher,
             password,
+            plugin,
+            plugin_opts,
             ..
         } => {
             if let Some(method) = ss2022::Ss2022Method::from_name(cipher) {
+                if plugin.is_some() {
+                    anyhow::bail!("ss2022 with plugin is not supported");
+                }
                 let psk_list = ss2022::decode_master_keys(password, method.salt_len)?;
                 let master_key = psk_list
                     .last()
@@ -537,6 +576,7 @@ async fn connect_encrypted_via(
                 port: *port,
                 cipher: cipher_kind,
                 password: password.clone(),
+                plugin: ss_plugin(plugin, plugin_opts, server)?,
             };
             Ok(OutboundConn::Shadowsocks(
                 shadowsocks::SsConn::connect_over(via, &node, target).await?,
@@ -638,9 +678,14 @@ pub async fn connect_outbound(proxy: &Proxy, target: &Target) -> anyhow::Result<
             port,
             cipher,
             password,
+            plugin,
+            plugin_opts,
             ..
         } => {
             if let Some(method) = ss2022::Ss2022Method::from_name(cipher) {
+                if plugin.is_some() {
+                    anyhow::bail!("ss2022 with plugin is not supported");
+                }
                 let psk_list = ss2022::decode_master_keys(password, method.salt_len)?;
                 let master_key = psk_list
                     .last()
@@ -664,6 +709,7 @@ pub async fn connect_outbound(proxy: &Proxy, target: &Target) -> anyhow::Result<
                 port: *port,
                 cipher,
                 password: password.clone(),
+                plugin: ss_plugin(plugin, plugin_opts, server)?,
             };
             Ok(OutboundConn::Shadowsocks(
                 shadowsocks::SsConn::connect(&node, target).await?,
