@@ -1,9 +1,12 @@
 //! HTTP 上游代理出站（CONNECT 隧道）。
 
 use std::collections::HashMap;
+use std::io::Cursor;
+use std::pin::Pin;
+use std::task::{Context, Poll};
 
 use base64::Engine;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 
 use super::Target;
@@ -99,45 +102,102 @@ pub fn build_connect_request(node: &HttpNode, target: &Target) -> String {
     req
 }
 
-pub async fn connect(node: &HttpNode, target: &Target) -> anyhow::Result<TcpStream> {
-    let s = TcpStream::connect((node.server.as_str(), node.port)).await?;
-    handshake(s, node, target).await
+/// 先吐出 CONNECT 响应头后紧跟的预读字节，再读底层流的包装。
+pub struct PrefixedStream<S> {
+    inner: S,
+    pending: Cursor<Vec<u8>>,
 }
 
-/// 在已有流上做 HTTP CONNECT 握手（relay 链式转发用）。
-pub async fn handshake<S>(mut s: S, node: &HttpNode, target: &Target) -> anyhow::Result<S>
-where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
-{
+impl<S> PrefixedStream<S> {
+    pub fn new(inner: S, extra: Vec<u8>) -> Self {
+        Self {
+            inner,
+            pending: Cursor::new(extra),
+        }
+    }
+}
 
+impl<S: AsyncRead + Unpin> AsyncRead for PrefixedStream<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let len = self.pending.get_ref().len() as u64;
+        let pos = self.pending.position();
+        if pos < len {
+            let take = (len - pos).min(buf.remaining() as u64) as usize;
+            let start = pos as usize;
+            buf.put_slice(&self.pending.get_ref()[start..start + take]);
+            self.pending.set_position(start as u64 + take as u64);
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for PrefixedStream<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+pub async fn connect(node: &HttpNode, target: &Target) -> anyhow::Result<PrefixedStream<TcpStream>> {
+    let s = TcpStream::connect((node.server.as_str(), node.port)).await?;
+    let (s, extra) = handshake(s, node, target).await?;
+    Ok(PrefixedStream::new(s, extra))
+}
+
+/// 在已有流上做 HTTP CONNECT 握手（relay 链式转发用），返回流与响应头后紧跟的字节。
+/// 与 Mihomo 一致：代理可能在 200 后立刻带出隧道首字节，必须保留而不是丢弃。
+pub async fn handshake<S>(
+    mut s: S,
+    node: &HttpNode,
+    target: &Target,
+) -> anyhow::Result<(S, Vec<u8>)>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let req = build_connect_request(node, target);
     s.write_all(req.as_bytes()).await?;
 
-    // 读取响应头，直到 "\r\n\r\n"。
-    // 注意：MVP 简化实现，若代理在响应头后立即携带隧道数据，多余字节会被丢弃；
-    // 对以客户端先发言的协议（HTTP/HTTPS 浏览）影响很小。
     let mut buf = Vec::with_capacity(1024);
     let mut tmp = [0u8; 1024];
-    loop {
+    let head_end = loop {
         let n = s.read(&mut tmp).await?;
         if n == 0 {
             anyhow::bail!("http proxy closed during connect");
         }
         buf.extend_from_slice(&tmp[..n]);
-        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
-            break;
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
         }
         if buf.len() > 64 * 1024 {
             anyhow::bail!("http proxy response too long");
         }
-    }
+    };
 
-    let head = String::from_utf8_lossy(&buf);
+    let head = String::from_utf8_lossy(&buf[..head_end]);
     if !head.starts_with("HTTP/1.") || !head.contains(" 200") {
-        anyhow::bail!("http proxy connect failed: {}", head.lines().next().unwrap_or(""));
+        anyhow::bail!(
+            "http proxy connect failed: {}",
+            head.lines().next().unwrap_or("")
+        );
     }
 
-    Ok(s)
+    Ok((s, buf[head_end..].to_vec()))
 }
 
 
@@ -183,6 +243,39 @@ mod tests {
         assert_eq!(req.matches("Host: ").count(), 1, "{req}");
         assert!(req.contains("Host: 153.3.236.22:443\r\n"));
         assert!(!req.contains("Host: example.com:443"));
+    }
+
+    #[tokio::test]
+    async fn handshake_preserves_bytes_after_response() {
+        let (client, server) = tokio::io::duplex(4096);
+        let mut node = HttpNode::default();
+        node.headers
+            .insert("Host".into(), "153.3.236.22:443".into());
+        let helper = tokio::spawn(async move {
+            let mut s = server;
+            let mut buf = [0u8; 512];
+            let n = s.read(&mut buf).await.unwrap();
+            assert!(String::from_utf8_lossy(&buf[..n]).starts_with("CONNECT "));
+            s.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\nEXTRA")
+                .await
+                .unwrap();
+        });
+        let (stream, extra) = handshake(
+            client,
+            &node,
+            &Target {
+                host: "www.gstatic.com".into(),
+                port: 443,
+            },
+        )
+        .await
+        .unwrap();
+        helper.await.unwrap();
+        assert_eq!(&extra, b"EXTRA");
+        let mut prefixed = PrefixedStream::new(stream, extra);
+        let mut out = [0u8; 5];
+        prefixed.read_exact(&mut out).await.unwrap();
+        assert_eq!(&out, b"EXTRA");
     }
 
     #[test]

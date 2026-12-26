@@ -1353,8 +1353,10 @@ pub async fn connect_outbound_via(
                 path: path.clone(),
                 del_host: *del_host,
             };
-            let stream = http::handshake(via, &node, target).await?;
-            Ok(OutboundConn::Plain(ProxyStream::Boxed(stream)))
+            let (stream, extra) = http::handshake(via, &node, target).await?;
+            Ok(OutboundConn::Plain(ProxyStream::Boxed(Box::new(
+                http::PrefixedStream::new(stream, extra),
+            ))))
         }
         Proxy::Trojan { password, .. } => {
             let stream = dial_transport(proxy, Some(via)).await?;
@@ -1636,9 +1638,9 @@ pub async fn connect_outbound(proxy: &Proxy, target: &Target) -> anyhow::Result<
                 path: path.clone(),
                 del_host: *del_host,
             };
-            Ok(OutboundConn::Plain(ProxyStream::Tcp(
+            Ok(OutboundConn::Plain(ProxyStream::Boxed(Box::new(
                 http::connect(&node, target).await?,
-            )))
+            ))))
         }
         Proxy::Vmess { .. } => {
             let node = vmess_node(proxy).expect("vmess node");

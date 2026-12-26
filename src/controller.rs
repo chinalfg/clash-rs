@@ -412,7 +412,14 @@ fn parse_probe_url(url: &str) -> anyhow::Result<(bool, String, u16, String)> {
 pub async fn probe_proxy(proxy: &crate::config::Proxy, url: &str, timeout: std::time::Duration) -> u64 {
     match tokio::time::timeout(timeout, probe_inner(proxy, url)).await {
         Ok(Ok(ms)) => ms,
-        _ => 0,
+        Ok(Err(e)) => {
+            tracing::info!("probe failed ({url}): {e:#}");
+            0
+        }
+        Err(_) => {
+            tracing::info!("probe timeout ({url})");
+            0
+        }
     }
 }
 
@@ -454,8 +461,9 @@ where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    // 与 Mihomo URLTest 一致发 HEAD，避免部分探测目标拒绝 GET 或返回大响应体。
     let req = format!(
-        "GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: dance-rs\r\nAccept: */*\r\nConnection: close\r\n\r\n"
+        "HEAD {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: Go-http-client/1.1\r\nAccept: */*\r\nConnection: close\r\n\r\n"
     );
     stream.write_all(req.as_bytes()).await?;
     stream.flush().await?;
