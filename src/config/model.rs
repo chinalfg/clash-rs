@@ -531,7 +531,9 @@ pub enum Proxy {
         username: Option<String>,
         #[serde(default)]
         password: Option<String>,
-        #[serde(default)]
+        // 订阅里 X-T5-Auth 等头常为 YAML 数字（如 683556433），需按标量转字符串，
+        // 否则整条 http 节点反序列化失败被降级为 Unsupported，测速恒超时。
+        #[serde(default, deserialize_with = "de_headers_single")]
         headers: HashMap<String, String>,
         #[serde(default)]
         path: Option<String>,
@@ -2656,6 +2658,32 @@ proxies:
         }
         assert_eq!(cfg.proxies[1].type_name(), "cns");
         assert_eq!(cfg.dialer_proxies.get("cns1").map(|s| s.as_str()), Some("front"));
+    }
+
+    #[test]
+    fn http_proxy_numeric_header_parsed() {
+        // 百度直连订阅里 X-T5-Auth 是未加引号的 YAML 数字，不能因此降级成 Unsupported。
+        let yaml = r#"
+proxies:
+  - name: 保定联通①
+    server: 110.242.70.68
+    type: http
+    port: 443
+    headers:
+      Host: 153.3.236.22:443
+      X-T5-Auth: 683556433
+    udp: false
+"#;
+        let cfg = Config::from_str(yaml).unwrap();
+        match &cfg.proxies[0] {
+            Proxy::Http { server, headers, .. } => {
+                assert_eq!(server, "110.242.70.68");
+                assert_eq!(headers.get("Host").map(|s| s.as_str()), Some("153.3.236.22:443"));
+                assert_eq!(headers.get("X-T5-Auth").map(|s| s.as_str()), Some("683556433"));
+            }
+            other => panic!("expected Http, got {other:?}"),
+        }
+        assert!(cfg.warnings.is_empty(), "{:?}", cfg.warnings);
     }
 
     #[test]
