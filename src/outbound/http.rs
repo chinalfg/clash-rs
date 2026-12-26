@@ -79,10 +79,11 @@ pub fn build_connect_request(node: &HttpNode, target: &Target) -> String {
     } else {
         format!("CONNECT {connect_target} HTTP/1.1\r\n")
     };
-    if !node.del_host || custom_host {
+    // 自定义 Host/UA 替代默认值，不能与默认头重复（双 Host 会被百度 T5 直连拒绝）。
+    if !node.del_host && !custom_host {
         req.push_str(&format!("Host: {addr}\r\n"));
     }
-    if !node.del_host || custom_ua {
+    if !node.del_host && !custom_ua {
         req.push_str("User-Agent: Go-http-client/1.1\r\n");
     }
     req.push_str("Proxy-Connection: Keep-Alive\r\n");
@@ -170,6 +171,18 @@ mod tests {
         let req = build_connect_request(&node, &target());
         assert!(req.starts_with("CONNECT example.com:443@mix HTTP/1.1\r\n"));
         assert!(!req.contains("dingtalk"));
+    }
+
+    #[test]
+    fn custom_host_replaces_default_host() {
+        // 百度直连节点：headers 带 Host/X-T5-Auth，CONNECT 里只能有一个 Host。
+        let mut node = HttpNode::default();
+        node.headers.insert("Host".into(), "153.3.236.22:443".into());
+        node.headers.insert("X-T5-Auth".into(), "683556433".into());
+        let req = build_connect_request(&node, &target());
+        assert_eq!(req.matches("Host: ").count(), 1, "{req}");
+        assert!(req.contains("Host: 153.3.236.22:443\r\n"));
+        assert!(!req.contains("Host: example.com:443"));
     }
 
     #[test]
