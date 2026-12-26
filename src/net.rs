@@ -30,3 +30,13 @@ pub fn bind_tcp_dual(port: u16) -> std::io::Result<TcpListener> {
     sock.set_nonblocking(true)?;
     TcpListener::from_std(sock.into())
 }
+
+/// 出站拨号超时：上游黑洞时快速失败让组回退，不卡 OS SYN 超时。
+pub const DIAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+pub async fn tcp_connect<A: tokio::net::ToSocketAddrs>(addr: A) -> std::io::Result<tokio::net::TcpStream> {
+    match tokio::time::timeout(DIAL_TIMEOUT, tokio::net::TcpStream::connect(addr)).await {
+        Ok(r) => r,
+        Err(_) => Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "dial timeout")),
+    }
+}

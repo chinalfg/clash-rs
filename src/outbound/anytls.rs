@@ -428,7 +428,7 @@ async fn dial_tls(
 ) -> anyhow::Result<meta_protocol::BoxStream> {
     let base: meta_protocol::BoxStream = match base {
         Some(b) => b,
-        None => Box::new(TcpStream::connect((node.server.as_str(), node.port)).await?),
+        None => Box::new(crate::net::tcp_connect((node.server.as_str(), node.port)).await?),
     };
     let base = match &node.shadow_tls_opts {
         Some(opts) if opts.enabled() => {

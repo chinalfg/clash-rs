@@ -105,12 +105,22 @@ fn build_runtime() -> std::io::Result<tokio::runtime::Runtime> {
         .build()
 }
 
+fn ffi_guard<F: FnOnce() -> i32>(f: F) -> i32 {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|_| {
+        tracing::error!("FFI panic caught");
+        -1
+    })
+}
+
 /// 从 YAML 字符串启动内核，成功返回实际监听的端口，失败返回 -1。
 ///
 /// # Safety
 /// `config_yaml` 必须是合法的 NUL 结尾 UTF-8 字符串指针，或空指针。
 #[no_mangle]
 pub extern "C" fn clashrs_start(config_yaml: *const c_char) -> i32 {
+    ffi_guard(|| clashrs_start_impl(config_yaml))
+}
+fn clashrs_start_impl(config_yaml: *const c_char) -> i32 {
     if config_yaml.is_null() {
         return -1;
     }
@@ -127,20 +137,19 @@ pub extern "C" fn clashrs_start(config_yaml: *const c_char) -> i32 {
 /// 接管 Android VpnService 的 tun fd，成功返回 0。
 #[no_mangle]
 pub extern "C" fn clashrs_attach_tun(fd: i32) -> i32 {
-    match attach_tun_inner(fd) {
+    ffi_guard(|| match attach_tun_inner(fd) {
         Ok(()) => 0,
         Err(e) => {
             tracing::error!("clashrs_attach_tun failed: {e:#}");
             -1
         }
-    }
+    })
 }
 
 /// 停止当前内核实例，成功返回 0。
 #[no_mangle]
 pub extern "C" fn clashrs_stop() -> i32 {
-    stop_inner();
-    0
+    ffi_guard(|| { stop_inner(); 0 })
 }
 
 /// 返回版本号（指向静态 C 字符串，无需释放）。
@@ -338,6 +347,7 @@ mod android_jni {
         _class: JClass<'_>,
         config: JString<'_>,
     ) -> jint {
+        super::ffi_guard(|| {
         let yaml = match env.get_string(&config) {
             Ok(s) => s.to_string_lossy().to_string(),
             Err(e) => {
@@ -352,6 +362,7 @@ mod android_jni {
                 -1
             }
         }
+        })
     }
 
     #[no_mangle]
@@ -361,6 +372,7 @@ mod android_jni {
         config: JString<'_>,
         tun_fd: jint,
     ) -> jint {
+        super::ffi_guard(|| {
         let yaml = match env.get_string(&config) {
             Ok(s) => s.to_string_lossy().to_string(),
             Err(e) => {
@@ -368,16 +380,21 @@ mod android_jni {
                 return -1;
             }
         };
-        match super::start_inner(&yaml).and_then(|port| {
-            super::attach_tun_inner(tun_fd)?;
-            Ok(port)
-        }) {
-            Ok(port) => port as jint,
+        match super::start_inner(&yaml) {
+            Ok(port) => match super::attach_tun_inner(tun_fd) {
+                Ok(()) => port as jint,
+                Err(e) => {
+                    tracing::error!("JNI startWithTun attach failed: {e:#}");
+                    super::stop_inner();
+                    -1
+                }
+            },
             Err(e) => {
                 tracing::error!("JNI startWithTun failed: {e:#}");
                 -1
             }
         }
+        })
     }
 
     #[no_mangle]
@@ -385,8 +402,7 @@ mod android_jni {
         _env: JNIEnv<'_>,
         _class: JClass<'_>,
     ) -> jint {
-        super::stop_inner();
-        0
+        super::ffi_guard(|| { super::stop_inner(); 0 })
     }
 
     #[no_mangle]

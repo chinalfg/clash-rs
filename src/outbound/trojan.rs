@@ -19,7 +19,7 @@ pub struct TrojanNode {
 
 /// 建立 Trojan 隧道并返回已完成握手的 TLS 流。
 pub async fn connect(node: &TrojanNode, target: &Target) -> anyhow::Result<ProxyStream> {
-    let tcp = TcpStream::connect((node.server.as_str(), node.port)).await?;
+    let tcp = crate::net::tcp_connect((node.server.as_str(), node.port)).await?;
     connect_over(tcp, node, target).await
 }
 

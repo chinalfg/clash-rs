@@ -112,7 +112,9 @@ where
     let connector = TlsConnector::from(Arc::new(config));
     let name = ServerName::try_from(server.to_string())
         .map_err(|e| anyhow::anyhow!("invalid TLS server name {server}: {e}"))?;
-    let stream = connector.connect(name, stream).await?;
+    let stream = tokio::time::timeout(crate::net::DIAL_TIMEOUT, connector.connect(name, stream))
+        .await
+        .map_err(|_| anyhow::anyhow!("tls handshake timeout"))??;
     let negotiated = stream
         .get_ref()
         .1

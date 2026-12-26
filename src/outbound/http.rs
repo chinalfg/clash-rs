@@ -155,7 +155,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for PrefixedStream<S> {
 }
 
 pub async fn connect(node: &HttpNode, target: &Target) -> anyhow::Result<PrefixedStream<TcpStream>> {
-    let s = TcpStream::connect((node.server.as_str(), node.port)).await?;
+    let s = crate::net::tcp_connect((node.server.as_str(), node.port)).await?;
     let (s, extra) = handshake(s, node, target).await?;
     Ok(PrefixedStream::new(s, extra))
 }
@@ -176,7 +176,9 @@ where
     let mut buf = Vec::with_capacity(1024);
     let mut tmp = [0u8; 1024];
     let head_end = loop {
-        let n = s.read(&mut tmp).await?;
+        let n = tokio::time::timeout(crate::net::DIAL_TIMEOUT, s.read(&mut tmp))
+            .await
+            .map_err(|_| anyhow::anyhow!("http proxy connect timeout"))??;
         if n == 0 {
             anyhow::bail!("http proxy closed during connect");
         }
@@ -190,7 +192,12 @@ where
     };
 
     let head = String::from_utf8_lossy(&buf[..head_end]);
-    if !head.starts_with("HTTP/1.") || !head.contains(" 200") {
+    let status_ok = head.lines().next().is_some_and(|line| {
+        let mut parts = line.split_whitespace();
+        parts.next().is_some_and(|v| v.starts_with("HTTP/1."))
+            && parts.next() == Some("200")
+    });
+    if !status_ok {
         anyhow::bail!(
             "http proxy connect failed: {}",
             head.lines().next().unwrap_or("")

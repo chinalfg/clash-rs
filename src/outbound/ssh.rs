@@ -308,7 +308,7 @@ async fn connect_handle(
         match via {
             Some(stream) => client::connect_stream(config, stream, handler).await,
             None => {
-                let tcp = TcpStream::connect((node.server.as_str(), node.port))
+                let tcp = crate::net::tcp_connect((node.server.as_str(), node.port))
                     .await
                     .map_err(russh::Error::IO)?;
                 let _ = tcp.set_nodelay(true);

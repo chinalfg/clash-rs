@@ -230,7 +230,7 @@ pub fn make_dial(server: &str, port: u16, security: &Security) -> xhttp::DialFn 
         let server = server.clone();
         let security = security.clone();
         Box::pin(async move {
-            let tcp = TcpStream::connect((server.as_str(), port)).await?;
+            let tcp = crate::net::tcp_connect((server.as_str(), port)).await?;
             apply_security(Box::new(tcp), &security).await
         })
     })
@@ -550,7 +550,7 @@ pub async fn connect_server(
     use_tls: bool,
     skip_cert_verify: bool,
 ) -> anyhow::Result<ProxyStream> {
-    let tcp = TcpStream::connect((server, port)).await?;
+    let tcp = crate::net::tcp_connect((server, port)).await?;
     if use_tls {
         Ok(ProxyStream::Tls(tls::connect(tcp, server, skip_cert_verify).await?))
     } else {
@@ -565,7 +565,7 @@ async fn connect_vless_meta(proxy: &Proxy, target: &Target) -> anyhow::Result<me
         .ok_or_else(|| anyhow::anyhow!("expected VLESS proxy"))?;
     let mp = vless_meta_config(proxy)?;
     let mt = meta_protocol::Target::new(target.host.clone(), target.port)?;
-    let tcp = TcpStream::connect((server.as_str(), port)).await?;
+    let tcp = crate::net::tcp_connect((server.as_str(), port)).await?;
     meta_protocol::vless::connect(tcp, &mp, &mt, 1).await
 }
 
@@ -1139,7 +1139,7 @@ pub async fn dial_transport(
     let pooled = base.is_none();
     let base: meta_protocol::BoxStream = match base {
         Some(via) => via,
-        None => Box::new(TcpStream::connect((server.as_str(), port)).await?),
+        None => Box::new(crate::net::tcp_connect((server.as_str(), port)).await?),
     };
     // 安全层：ShadowTLS 替代 TLS；Reality/指纹走 BoringSSL 栈；其余 rustls。
     let (stream, scheme): (meta_protocol::BoxStream, &str) = if security.shadow_enabled() {
@@ -1569,7 +1569,7 @@ pub async fn connect_outbound(proxy: &Proxy, target: &Target) -> anyhow::Result<
             if shadow_tls_opts.as_ref().map(|o| o.enabled()).unwrap_or(false)
                 || (ss2022::Ss2022Method::from_name(cipher).is_some() && plugin.is_some())
             {
-                let tcp = TcpStream::connect((server.as_str(), *port)).await?;
+                let tcp = crate::net::tcp_connect((server.as_str(), *port)).await?;
                 return connect_encrypted_via(proxy, target, Box::new(tcp)).await;
             }
             if let Some(method) = ss2022::Ss2022Method::from_name(cipher) {
@@ -1676,7 +1676,7 @@ pub async fn connect_outbound(proxy: &Proxy, target: &Target) -> anyhow::Result<
             Ok(OutboundConn::Plain(ProxyStream::Boxed(stream)))
         }
         Proxy::Shadowtls { server, port, .. } => {
-            let tcp = TcpStream::connect((server.as_str(), *port)).await?;
+            let tcp = crate::net::tcp_connect((server.as_str(), *port)).await?;
             shadowtls_connect_over(Box::new(tcp), proxy, target).await
         }
         Proxy::Hysteria2 {

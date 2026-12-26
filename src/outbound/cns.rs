@@ -235,7 +235,7 @@ where
 
 /// 直连 CNS 服务器并握手（TCP）。
 pub async fn connect(node: &CnsNode, target: &Target) -> anyhow::Result<CnsStream<TcpStream>> {
-    let tcp = TcpStream::connect((node.server.as_str(), node.port)).await?;
+    let tcp = crate::net::tcp_connect((node.server.as_str(), node.port)).await?;
     handshake(tcp, node, target, false).await
 }
 
@@ -293,7 +293,7 @@ pub async fn spawn_udp_session(
     wrap_response: WrapResponse,
 ) -> anyhow::Result<mpsc::UnboundedSender<Vec<u8>>> {
     let target_ip = crate::config::resolve_host(&target.host).await?;
-    let tcp = TcpStream::connect((node.server.as_str(), node.port)).await?;
+    let tcp = crate::net::tcp_connect((node.server.as_str(), node.port)).await?;
     let stream = handshake(tcp, &node, &target, true).await?;
     let (mut reader, mut writer) = tokio::io::split(stream);
     let t = target.clone();

@@ -1982,7 +1982,7 @@ async fn create_underlay(node: &MieruNode) -> anyhow::Result<Arc<Underlay>> {
     match node.transport {
         Transport::Tcp => {
             let server_ip = crate::config::resolve_host(&node.server).await?;
-            let stream = tokio::net::TcpStream::connect(SocketAddr::new(server_ip, port)).await?;
+            let stream = crate::net::tcp_connect(SocketAddr::new(server_ip, port)).await?;
             let (reader, writer) = tokio::io::split(stream);
             let underlay = make_underlay(
                 UnderlayKind::Tcp {

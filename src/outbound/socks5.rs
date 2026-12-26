@@ -13,7 +13,7 @@ pub struct Socks5Node {
 }
 
 pub async fn connect(node: &Socks5Node, target: &Target) -> anyhow::Result<TcpStream> {
-    let s = TcpStream::connect((node.server.as_str(), node.port)).await?;
+    let s = crate::net::tcp_connect((node.server.as_str(), node.port)).await?;
     handshake(s, node, target).await
 }
 

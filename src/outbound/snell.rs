@@ -1357,7 +1357,7 @@ impl Drop for SnellStream {
 async fn dial_core(node: &SnellNode, via: Option<meta_protocol::BoxStream>) -> anyhow::Result<SnellCore> {
     let base: meta_protocol::BoxStream = match via {
         Some(stream) => stream,
-        None => Box::new(TcpStream::connect((node.server.as_str(), node.port)).await?),
+        None => Box::new(crate::net::tcp_connect((node.server.as_str(), node.port)).await?),
     };
     let wrapped: meta_protocol::BoxStream = match node.obfs_mode() {
         "" => base,

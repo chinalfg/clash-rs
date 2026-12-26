@@ -188,7 +188,7 @@ impl VmessConn {
             let stream = super::xhttp::connect(up, download, hint).await?;
             return Self::connect_over_transport_cmd(stream, node, target, command).await;
         }
-        let base = tokio::net::TcpStream::connect((node.server.as_str(), node.port)).await?;
+        let base = crate::net::tcp_connect((node.server.as_str(), node.port)).await?;
         Self::connect_over_cmd(Box::new(base), node, target, command).await
     }
 

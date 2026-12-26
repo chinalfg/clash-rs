@@ -115,7 +115,7 @@ pub async fn apply_plugin(
 impl SsConn {
     /// 连接 SS 服务器，完成握手，并请求连接 `target`。
     pub async fn connect(node: &SsNode, target: &Target) -> anyhow::Result<Self> {
-        let stream = TcpStream::connect((node.server.as_str(), node.port)).await?;
+        let stream = crate::net::tcp_connect((node.server.as_str(), node.port)).await?;
         Self::connect_over(Box::new(stream), node, target).await
     }
 

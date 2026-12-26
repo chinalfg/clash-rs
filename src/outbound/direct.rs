@@ -5,6 +5,6 @@ use tokio::net::TcpStream;
 use super::Target;
 
 pub async fn connect(target: &Target) -> anyhow::Result<TcpStream> {
-    let stream = TcpStream::connect((target.host.as_str(), target.port)).await?;
+    let stream = crate::net::tcp_connect((target.host.as_str(), target.port)).await?;
     Ok(stream)
 }

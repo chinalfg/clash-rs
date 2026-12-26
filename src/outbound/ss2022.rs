@@ -181,7 +181,7 @@ impl Ss2022Conn {
     }
 
     pub async fn connect(node: &Ss2022Node, target: &Target) -> anyhow::Result<Self> {
-        let stream = TcpStream::connect((node.server.as_str(), node.port)).await?;
+        let stream = crate::net::tcp_connect((node.server.as_str(), node.port)).await?;
         Self::connect_over(Box::new(stream), node, target).await
     }
 
