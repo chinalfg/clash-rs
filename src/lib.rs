@@ -52,6 +52,51 @@ async fn bind_listener(
     Ok(tokio::net::TcpListener::bind((bind_host, port)).await?)
 }
 
+/// 周期把分配器空闲页还给系统：长跑峰值 RSS 不回落是内存虚高主因之一。
+/// 每 60 秒 malloc_trim 一次，全进程只起一个线程。
+fn spawn_memory_trim() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        std::thread::Builder::new()
+            .name("malloc-trim".into())
+            .spawn(|| loop {
+                std::thread::sleep(std::time::Duration::from_secs(60));
+                // Android bionic 无 malloc_trim，用 mallopt(M_PURGE_ALL) 立即归还空闲页；
+                // Linux glibc 用 malloc_trim。两者都直接声明，避免 libc crate 覆盖差异。
+                #[cfg(target_os = "android")]
+                unsafe {
+                    // mallopt 是 API 26+ 符号、链接期目标是 24，运行时 dlsym 取，
+                    // 老系统取不到就跳过，不影响启动。
+                    type MalloptFn = unsafe extern "C" fn(i32, i32) -> i32;
+                    static MALLOPT: std::sync::OnceLock<Option<MalloptFn>> =
+                        std::sync::OnceLock::new();
+                    let f = MALLOPT.get_or_init(|| {
+                        let sym = libc::dlsym(
+                            libc::RTLD_DEFAULT,
+                            b"mallopt\0".as_ptr() as *const libc::c_char,
+                        );
+                        if sym.is_null() {
+                            None
+                        } else {
+                            Some(std::mem::transmute::<*mut libc::c_void, MalloptFn>(sym))
+                        }
+                    });
+                    if let Some(mallopt) = f {
+                        mallopt(-104, 0); // M_PURGE_ALL
+                    }
+                }
+                #[cfg(all(unix, not(target_os = "android")))]
+                unsafe {
+                    extern "C" {
+                        fn malloc_trim(pad: usize) -> i32;
+                    }
+                    malloc_trim(0);
+                }
+            })
+            .ok();
+    });
+}
+
 /// 构建 tokio 运行时：固定 2 个 worker，降低移动端线程栈与分配器占用。
 fn build_runtime() -> std::io::Result<tokio::runtime::Runtime> {
     tokio::runtime::Builder::new_multi_thread()
@@ -113,6 +158,7 @@ pub fn start_file_blocking(path: &str) -> anyhow::Result<()> {
 /// 独立进程模式（App 外部内核契约）：从配置启动 mixed 入站、控制接口与 TUN fd。
 pub fn run_standalone(yaml: &str) -> anyhow::Result<()> {
     logs::init_tracing();
+    spawn_memory_trim();
     let cfg = config::Config::from_str(yaml)?;
     let mixed_port = cfg.mixed_port;
     let bind_host = if cfg.allow_lan { "0.0.0.0" } else { "127.0.0.1" };
@@ -172,6 +218,7 @@ pub fn run_standalone(yaml: &str) -> anyhow::Result<()> {
 
 fn start_inner(yaml: &str) -> anyhow::Result<u16> {
     logs::init_tracing();
+    spawn_memory_trim();
     stop_inner();
 
     let cfg = config::Config::from_str(yaml)?;

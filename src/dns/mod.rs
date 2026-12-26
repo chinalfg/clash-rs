@@ -1,6 +1,6 @@
 //! 内置 DNS 服务器：支持 fake-ip 与上游转发，为 VPN/TUN 场景提供域名还原能力。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -159,18 +159,26 @@ impl Default for DnsConfig {
     }
 }
 
+/// fake-ip 每池（v4 / v6 各一池）映射上限，超出按分配顺序淘汰最旧条目，
+/// 防止长跑时映射表只增不减吃内存（参考 concord 的 65536/池）。
+pub const FAKE_IP_POOL_CAP: usize = 65536;
+
 /// fake-ip 映射状态，供路由与 TUN 还原使用。
 pub struct DnsState {
     cfg: DnsConfig,
     next_ip: AtomicU32,
     ip_to_domain: Mutex<HashMap<Ipv4Addr, String>>,
     domain_to_ip: Mutex<HashMap<String, Ipv4Addr>>,
+    /// v4 分配顺序（FIFO 淘汰用，只记域名）。
+    v4_order: Mutex<VecDeque<String>>,
     base: u32,
     mask: u32,
     /// IPv6 fake-ip 分配游标与映射（AAAA 查询）。
     v6_next: Mutex<u128>,
     v6_ip_to_domain: Mutex<HashMap<Ipv6Addr, String>>,
     v6_domain_to_ip: Mutex<HashMap<String, Ipv6Addr>>,
+    /// v6 分配顺序（FIFO 淘汰用，只记域名）。
+    v6_order: Mutex<VecDeque<String>>,
     /// respect-rules 时回查路由的 Core 弱引用（避免循环引用）。
     core: Mutex<Option<std::sync::Weak<crate::core::Core>>>,
     /// 顶层 `hosts:` 映射（域名小写 → IP 或域名列表），整合方经 set_hosts 注入。
@@ -193,11 +201,13 @@ impl DnsState {
             next_ip: AtomicU32::new(base),
             ip_to_domain: Mutex::new(HashMap::new()),
             domain_to_ip: Mutex::new(HashMap::new()),
+            v4_order: Mutex::new(VecDeque::new()),
             base,
             mask,
             v6_next: Mutex::new(v6_base),
             v6_ip_to_domain: Mutex::new(HashMap::new()),
             v6_domain_to_ip: Mutex::new(HashMap::new()),
+            v6_order: Mutex::new(VecDeque::new()),
             core: Mutex::new(None),
             hosts: Mutex::new(HashMap::new()),
             rule_providers: Mutex::new(None),
@@ -279,8 +289,10 @@ impl DnsState {
                     continue;
                 }
                 let key = domain.to_ascii_lowercase();
-                lock(&self.ip_to_domain).insert(ip, key.clone());
-                lock(&self.domain_to_ip).insert(key, ip);
+                if lock(&self.domain_to_ip).insert(key.clone(), ip).is_none() {
+                    lock(&self.v4_order).push_back(key.clone());
+                }
+                lock(&self.ip_to_domain).insert(ip, key);
                 max_used = Some(max_used.map_or(u32::from(ip), |m| m.max(u32::from(ip))));
                 count += 1;
             }
@@ -301,8 +313,10 @@ impl DnsState {
                     continue;
                 }
                 let key = domain.to_ascii_lowercase();
-                lock(&self.v6_ip_to_domain).insert(ip, key.clone());
-                lock(&self.v6_domain_to_ip).insert(key, ip);
+                if lock(&self.v6_domain_to_ip).insert(key.clone(), ip).is_none() {
+                    lock(&self.v6_order).push_back(key.clone());
+                }
+                lock(&self.v6_ip_to_domain).insert(ip, key);
                 max_used = Some(max_used.map_or(u128::from(ip), |m| m.max(u128::from(ip))));
                 count += 1;
             }
@@ -310,6 +324,9 @@ impl DnsState {
                 *lock(&self.v6_next) = max.wrapping_add(1);
             }
         }
+        // 落盘文件可能超上限（旧版本无上限）：读回后同样淘汰。
+        self.evict_v4_over_cap();
+        self.evict_v6_over_cap();
         if count > 0 {
             tracing::info!("store-fake-ip: restored {count} mappings from {}", path.display());
         }
@@ -355,6 +372,53 @@ impl DnsState {
         handle_query(query, &self.cfg, self).await.ok()
     }
 
+    /// v4 池超上限时按分配顺序淘汰最旧映射（双向表同步删）。
+    fn evict_v4_over_cap(&self) {
+        let mut order = lock(&self.v4_order);
+        let mut d2i = lock(&self.domain_to_ip);
+        if d2i.len() <= FAKE_IP_POOL_CAP {
+            return;
+        }
+        let mut i2d = lock(&self.ip_to_domain);
+        while d2i.len() > FAKE_IP_POOL_CAP {
+            let Some(old) = order.pop_front() else { break };
+            if let Some(ip) = d2i.remove(&old) {
+                if i2d.get(&ip).map(String::as_str) == Some(old.as_str()) {
+                    i2d.remove(&ip);
+                }
+            }
+        }
+        // 淘汰后容量远超实际条目时回收桶内存，配合周期 malloc_trim 降 RSS。
+        if d2i.capacity() > FAKE_IP_POOL_CAP * 2 {
+            d2i.shrink_to_fit();
+            i2d.shrink_to_fit();
+            order.shrink_to_fit();
+        }
+    }
+
+    /// v6 池超上限时按分配顺序淘汰最旧映射（双向表同步删）。
+    fn evict_v6_over_cap(&self) {
+        let mut order = lock(&self.v6_order);
+        let mut d2i = lock(&self.v6_domain_to_ip);
+        if d2i.len() <= FAKE_IP_POOL_CAP {
+            return;
+        }
+        let mut i2d = lock(&self.v6_ip_to_domain);
+        while d2i.len() > FAKE_IP_POOL_CAP {
+            let Some(old) = order.pop_front() else { break };
+            if let Some(ip) = d2i.remove(&old) {
+                if i2d.get(&ip).map(String::as_str) == Some(old.as_str()) {
+                    i2d.remove(&ip);
+                }
+            }
+        }
+        if d2i.capacity() > FAKE_IP_POOL_CAP * 2 {
+            d2i.shrink_to_fit();
+            i2d.shrink_to_fit();
+            order.shrink_to_fit();
+        }
+    }
+
     /// 为域名分配（或复用）一个 IPv6 fake-ip。
     pub fn allocate_v6(&self, domain: &str) -> Ipv6Addr {
         let key = domain.to_ascii_lowercase();
@@ -367,8 +431,19 @@ impl DnsState {
             *next = next.wrapping_add(1);
             ip
         };
-        lock(&self.v6_ip_to_domain).insert(ip, key.clone());
-        lock(&self.v6_domain_to_ip).insert(key, ip);
+        // IP 被复用（游标回绕）时清掉旧域名的正向映射，避免陈旧条目累积。
+        let replaced = lock(&self.v6_ip_to_domain).insert(ip, key.clone());
+        if let Some(old) = replaced {
+            if old != key {
+                let mut d2i = lock(&self.v6_domain_to_ip);
+                if d2i.get(&old) == Some(&ip) {
+                    d2i.remove(&old);
+                }
+            }
+        }
+        lock(&self.v6_domain_to_ip).insert(key.clone(), ip);
+        lock(&self.v6_order).push_back(key);
+        self.evict_v6_over_cap();
         self.maybe_persist();
         ip
     }
@@ -386,8 +461,20 @@ impl DnsState {
         } else {
             n
         });
-        lock(&self.ip_to_domain).insert(ip, key.clone());
-        lock(&self.domain_to_ip).insert(key, ip);
+        // v4 网段有限（默认 /16），游标回绕复用 IP 时清掉旧域名正向映射，
+        // 否则 domain_to_ip 会越过池上限只增不减。
+        let replaced = lock(&self.ip_to_domain).insert(ip, key.clone());
+        if let Some(old) = replaced {
+            if old != key {
+                let mut d2i = lock(&self.domain_to_ip);
+                if d2i.get(&old) == Some(&ip) {
+                    d2i.remove(&old);
+                }
+            }
+        }
+        lock(&self.domain_to_ip).insert(key.clone(), ip);
+        lock(&self.v4_order).push_back(key);
+        self.evict_v4_over_cap();
         self.maybe_persist();
         ip
     }
@@ -1356,6 +1443,29 @@ mod tests {
         assert_eq!(state.resolve_fake(IpAddr::V6(v6a)).as_deref(), Some("example.com"));
         assert!(state.is_fake(IpAddr::V6(v6c)));
         assert!(!state.is_fake(IpAddr::V6(Ipv6Addr::new(0x2001, 0x4860, 0, 0, 0, 0, 0, 0x8888))));
+    }
+
+    #[test]
+    fn fake_ip_pool_cap_evicts_oldest() {
+        let cfg = DnsConfig::default();
+        let state = DnsState::new(&cfg);
+        let first = state.allocate("d0.example");
+        let first6 = state.allocate_v6("d0.example");
+        for i in 1..=FAKE_IP_POOL_CAP {
+            state.allocate(&format!("d{i}.example"));
+            state.allocate_v6(&format!("d{i}.example"));
+        }
+        // 两池都封顶，最旧的 d0 被淘汰、最新的保留。
+        assert_eq!(lock(&state.domain_to_ip).len(), FAKE_IP_POOL_CAP);
+        assert_eq!(lock(&state.v6_domain_to_ip).len(), FAKE_IP_POOL_CAP);
+        assert_eq!(state.resolve_fake(IpAddr::V4(first)), None);
+        assert_eq!(state.resolve_fake(IpAddr::V6(first6)), None);
+        let last = format!("d{FAKE_IP_POOL_CAP}.example");
+        assert!(lock(&state.domain_to_ip).contains_key(&last));
+        assert!(lock(&state.v6_domain_to_ip).contains_key(&last));
+        // 继续分配仍封顶。
+        state.allocate("extra.example");
+        assert_eq!(lock(&state.domain_to_ip).len(), FAKE_IP_POOL_CAP);
     }
 
     #[test]
